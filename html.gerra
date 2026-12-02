@@ -1,0 +1,1515 @@
+/* =========================================================
+   ROTAS QUEBRADAS — vertical slice jogável
+   Mundo aberto · facções · economia material · sobrevivência
+   Sem dependências. Canvas 2D. Pixel art procedural.
+   ========================================================= */
+
+/* ---------------- 1. util ---------------- */
+const clamp = (v, a, b) => (v < a ? a : v > b ? b : v);
+const lerp = (a, b, t) => a + (b - a) * t;
+const dist = (ax, ay, bx, by) => Math.hypot(ax - bx, ay - by);
+const rnd = (a, b) => a + Math.random() * (b - a);
+const rndInt = (a, b) => Math.floor(a + Math.random() * (b - a + 1));
+const pick = arr => arr[Math.floor(Math.random() * arr.length)];
+
+function hash2(x, y) {
+  let h = Math.imul(x | 0, 374761393) + Math.imul(y | 0, 668265263);
+  h = Math.imul(h ^ (h >>> 13), 1274126177);
+  return ((h ^ (h >>> 16)) >>> 0) / 4294967296;
+}
+function smoothNoise(x, y) {
+  const x0 = Math.floor(x), y0 = Math.floor(y);
+  const fx = x - x0, fy = y - y0;
+  const s = t => t * t * (3 - 2 * t);
+  const a = hash2(x0, y0), b = hash2(x0 + 1, y0);
+  const c = hash2(x0, y0 + 1), d = hash2(x0 + 1, y0 + 1);
+  return lerp(lerp(a, b, s(fx)), lerp(c, d, s(fx)), s(fy));
+}
+function fbm(x, y) {
+  return 0.60 * smoothNoise(x / 16, y / 16)
+       + 0.27 * smoothNoise(x / 7, y / 7)
+       + 0.13 * smoothNoise(x / 3.2, y / 3.2);
+}
+
+/* ---------------- 2. config ---------------- */
+const TS = 16, W = 110, H = 100;
+const VW = 480, VH = 270;
+const T = { WATER: 0, SAND: 1, GRASS: 2, FOREST: 3, MOUNT: 4, ROAD: 5, TOWN: 6, FARM: 7 };
+
+/* ---------------- 3. itens ---------------- */
+const ITEMS = {
+  wheat:    { name: 'Trigo',       base: 8,   w: 1, cat: 'food' },
+  fish:     { name: 'Peixe',       base: 7,   w: 1, cat: 'food' },
+  meat:     { name: 'Carne',       base: 13,  w: 1, cat: 'food' },
+  bread:    { name: 'Pão',         base: 16,  w: 1, cat: 'food', use: { hunger: 45 } },
+  iron:     { name: 'Ferro',       base: 22,  w: 2, cat: 'mat'  },
+  leather:  { name: 'Couro',       base: 15,  w: 1, cat: 'mat'  },
+  cloth:    { name: 'Tecido',      base: 19,  w: 1, cat: 'mat'  },
+  tools:    { name: 'Ferramentas', base: 62,  w: 2, cat: 'mat'  },
+  medicine: { name: 'Remédio',     base: 48,  w: 1, cat: 'med', use: { hp: 55 } },
+  sword:    { name: 'Espada',      base: 130, w: 3, cat: 'gear', gear: 'weapon' },
+  armor:    { name: 'Peitoral',    base: 110, w: 3, cat: 'gear', gear: 'armor' }
+};
+const ITEM_IDS = Object.keys(ITEMS);
+
+/* ---------------- 4. facções ---------------- */
+const FACTIONS = {
+  valdren: { name: 'Casa Valdren',       color: '#c8b06a', desc: 'Nobreza feudal. Vive de trigo e pedágio.' },
+  guilda:  { name: 'Guilda do Ferro',    color: '#8fa7bd', desc: 'Mercadores e credores. Compra lealdade.' },
+  delta:   { name: 'Irmandade do Delta', color: '#7fc7a0', desc: 'Contrabando, rio e informação.' },
+  norte:   { name: 'Clãs do Norte',      color: '#c08a6a', desc: 'Cavalaria nômade. Saqueia na fome.' },
+  cinza:   { name: 'Ordem da Cinza',     color: '#b8b8c4', desc: 'Milicia religiosa. Cura e escolta.' }
+};
+
+/* ---------------- 5. mundo ---------------- */
+const tiles = new Uint8Array(W * H);
+const idx = (x, y) => y * W + x;
+const inBounds = (x, y) => x >= 0 && y >= 0 && x < W && y < H;
+const tileAt = (x, y) => (inBounds(x, y) ? tiles[idx(x, y)] : T.WATER);
+function walkable(x, y) {
+  const t = tileAt(x, y);
+  return t === T.GRASS || t === T.SAND || t === T.ROAD || t === T.FOREST || t === T.TOWN || t === T.FARM;
+}
+
+const towns = [];
+const TOWN_DEFS = [
+  { id: 'vale',  name: 'Vale do Trigo',     fac: 'valdren', x: 22, y: 72, produces: ['wheat', 'bread'],  consumes: ['iron', 'tools', 'cloth'],           pop: 340 },
+  { id: 'serra', name: 'Serra do Ferro',    fac: 'guilda',  x: 86, y: 24, produces: ['iron', 'tools'],   consumes: ['wheat', 'meat', 'fish'],            pop: 290 },
+  { id: 'delta', name: 'Delta Salgado',     fac: 'delta',   x: 86, y: 76, produces: ['fish', 'medicine'],consumes: ['wheat', 'cloth', 'tools'],          pop: 260 },
+  { id: 'norte', name: 'Estepes do Norte',  fac: 'norte',   x: 22, y: 20, produces: ['meat', 'leather'], consumes: ['wheat', 'iron', 'cloth'],           pop: 240 },
+  { id: 'aurel', name: 'Cidade Franca',     fac: 'cinza',   x: 54, y: 48, produces: ['cloth', 'tools'],  consumes: ['wheat', 'fish', 'meat', 'iron', 'leather'], pop: 520, neutral: true }
+];
+
+function generateWorld() {
+  for (let y = 0; y < H; y++) {
+    for (let x = 0; x < W; x++) {
+      const n = fbm(x, y);
+      const edge = Math.min(x, y, W - 1 - x, H - 1 - y);
+      let t;
+      if (edge < 2) t = T.WATER;
+      else if (n < 0.335) t = T.WATER;
+      else if (n < 0.375) t = T.SAND;
+      else if (n > 0.715) t = T.MOUNT;
+      else if (n > 0.615) t = T.FOREST;
+      else t = T.GRASS;
+      tiles[idx(x, y)] = t;
+    }
+  }
+  for (const d of TOWN_DEFS) {
+    const r = 6;
+    for (let y = d.y - r - 2; y <= d.y + r + 2; y++) {
+      for (let x = d.x - r - 2; x <= d.x + r + 2; x++) {
+        if (!inBounds(x, y)) continue;
+        const dd = dist(x, y, d.x, d.y);
+        if (dd <= r) tiles[idx(x, y)] = T.TOWN;
+        else if (dd <= r + 2) {
+          const cur = tiles[idx(x, y)];
+          if (cur === T.WATER || cur === T.MOUNT) tiles[idx(x, y)] = T.GRASS;
+          if (dd <= r + 1.3 && Math.random() < 0.45) tiles[idx(x, y)] = T.FARM;
+        }
+      }
+    }
+  }
+  const center = TOWN_DEFS.find(d => d.id === 'aurel');
+  for (const d of TOWN_DEFS) if (d !== center) carveRoad(d.x, d.y, center.x, center.y);
+  carveRoad(22, 72, 22, 20);
+  carveRoad(86, 24, 86, 76);
+
+  for (const d of TOWN_DEFS) {
+    const town = {
+      id: d.id, name: d.name, fac: d.fac, neutral: !!d.neutral,
+      tx: d.x, ty: d.y,
+      x: d.x * TS + TS / 2, y: d.y * TS + TS / 2,
+      pop: d.pop, produces: d.produces, consumes: d.consumes,
+      stock: {}, target: {}, prices: {},
+      prodTimer: rnd(4, 14), caravanTimer: rnd(10, 24),
+      guard: 4 + Math.floor(d.pop / 110),
+      rep: 0
+    };
+    for (const it of ITEM_IDS) {
+      const isProd = d.produces.includes(it);
+      const isCons = d.consumes.includes(it);
+      const target = isProd ? 170 : isCons ? 60 : 26;
+      town.target[it] = target;
+      // produtores começam com sobra; consumidores começam com falta.
+      // É essa assimetria que cria a rota comercial no dia 1.
+      let mult;
+      if (isProd) mult = rnd(1.30, 2.00);
+      else if (isCons) mult = rnd(0.12, 0.45);
+      else mult = rnd(0.5, 1.0);
+      town.stock[it] = Math.round(target * mult);
+    }
+    for (const it of ITEM_IDS) town.prices[it] = priceOf(town, it);
+    towns.push(town);
+  }
+}
+
+function carveRoad(ax, ay, bx, by) {
+  const steps = Math.max(Math.abs(bx - ax), Math.abs(by - ay)) * 2;
+  for (let i = 0; i <= steps; i++) {
+    const t = i / steps;
+    const x = Math.round(lerp(ax, bx, t));
+    const y = Math.round(lerp(ay, by, t));
+    for (let oy = -1; oy <= 1; oy++) {
+      for (let ox = -1; ox <= 1; ox++) {
+        if (Math.abs(ox) + Math.abs(oy) > 1) continue;
+        const px = x + ox, py = y + oy;
+        if (!inBounds(px, py)) continue;
+        if (tiles[idx(px, py)] === T.TOWN) continue;
+        tiles[idx(px, py)] = T.ROAD;
+      }
+    }
+  }
+}
+
+/* ---------------- 6. economia ---------------- */
+function priceOf(town, id) {
+  const base = ITEMS[id].base;
+  const stock = Math.max(0, town.stock[id]);
+  const ratio = (stock + 1) / (town.target[id] + 1);
+  const p = base * Math.pow(1 / ratio, 0.62);
+  return Math.max(base * 0.35, Math.min(base * 3.4, p));
+}
+function refreshPrices(town) {
+  for (const it of ITEM_IDS) town.prices[it] = priceOf(town, it);
+}
+
+/* ---------------- 7. estado ---------------- */
+const player = {
+  x: 0, y: 0, vx: 0, vy: 0,
+  hp: 100, maxHp: 100,
+  stamina: 100, maxStamina: 100,
+  hunger: 100,
+  gold: 60, debt: 0,
+  inv: {}, weapon: 0, armor: 0,
+  atkCd: 0, facing: 1, moving: false, attackAnim: 0,
+  rep: { valdren: 0, guilda: 0, delta: 0, norte: 0, cinza: 0 },
+  origin: null, trait: null, bonusAtk: 0,
+  kills: 0, caravansRaided: 0, goldFromTrade: 0
+};
+
+const ORIGINS = [
+  { id: 'fugido', name: 'Camponês fugido',
+    pro: 'Começa com 2 pães. Vende comida 22% mais caro.',
+    con: 'Devendo 120 moedas à Casa Valdren (juros de 2% ao dia).',
+    apply() { player.inv.bread = 2; player.gold = 20; player.rep.valdren = -15; player.debt = 120; player.trait = 'farmer'; } },
+  { id: 'soldado', name: 'Ex-soldado',
+    pro: '40 de vida extra e +3 de dano.',
+    con: 'Nenhuma reputação. Mercadores não te dão desconto.',
+    apply() { player.maxHp = 140; player.hp = 140; player.bonusAtk = 3; player.trait = 'soldier'; } },
+  { id: 'mercador', name: 'Aprendiz de mercador',
+    pro: 'Compra 6% mais barato, vende 6% mais caro. Começa com 90 moedas.',
+    con: 'Devendo 200 moedas à Guilda do Ferro.',
+    apply() { player.gold = 90; player.debt = 200; player.rep.guilda = 10; player.trait = 'trader'; } },
+  { id: 'ninguem', name: 'Filho de ninguém',
+    pro: 'Ninguém te conhece — sem inimigos, sem dívidas.',
+    con: 'Sem vantagem alguma. 60 moedas e nada mais.',
+    apply() { player.gold = 60; player.trait = 'nobody'; } }
+];
+
+const party = [];
+const enemies = [];
+const caravans = [];
+const camps = [];
+let day = 1, dayTime = 0.28;
+let gameTime = 0;
+let nearTown = null, nearCamp = null, nearCaravan = null;
+let paused = false;
+
+/* ---------------- 8. log ---------------- */
+function log(msg, cls) {
+  const el = document.getElementById('log');
+  if (!el) return;
+  const d = document.createElement('div');
+  if (cls) d.className = cls;
+  d.textContent = msg;
+  el.appendChild(d);
+  while (el.children.length > 7) el.removeChild(el.firstChild);
+  setTimeout(() => { d.style.opacity = '0'; }, 6200);
+  setTimeout(() => { if (d.parentNode) d.parentNode.removeChild(d); }, 7000);
+}
+
+/* ---------------- 9. inventário ---------------- */
+const INV_CAP = 70;
+function invWeight() {
+  let w = 0;
+  for (const k in player.inv) w += (player.inv[k] || 0) * ITEMS[k].w;
+  return w;
+}
+function addItem(id, qty) {
+  player.inv[id] = (player.inv[id] || 0) + qty;
+  if (player.inv[id] <= 0) delete player.inv[id];
+}
+const invCount = id => player.inv[id] || 0;
+const atkOf = () => 8 + player.weapon * 5 + player.bonusAtk;
+const defOf = () => player.armor * 3;
+
+/* ---------------- 10. caravanas (mercadoria física) ---------------- */
+function spawnCaravan() {
+  let best = null;
+  for (const town of towns) {
+    for (const it of town.produces) {
+      const surplus = town.stock[it] - town.target[it] * 0.8;
+      if (surplus < 25) continue;
+      let dest = null, need = -1;
+      for (const o of towns) {
+        if (o === town) continue;
+        const d = o.target[it] - o.stock[it];
+        if (d > need) { need = d; dest = o; }
+      }
+      if (!dest || need < 15) continue;
+      if (!best || surplus > best.surplus) best = { town, dest, it, surplus };
+    }
+  }
+  if (!best) return;
+
+  const qty = Math.floor(clamp(best.surplus * 0.5, 12, 45));
+  best.town.stock[best.it] -= qty;
+  refreshPrices(best.town);
+
+  const from = best.town, to = best.dest;
+  caravans.push({
+    x: from.x + rnd(-10, 10), y: from.y + rnd(-10, 10),
+    path: roadPath(from, to), seg: 0,
+    cargo: { [best.it]: qty },
+    cargoVal: qty * ITEMS[best.it].base,
+    owner: from.fac,
+    hp: 120, maxHp: 120, speed: 26,
+    guardCount: 1 + Math.floor(qty / 18)
+  });
+}
+
+function roadPath(a, b) {
+  const legs = [];
+  const aurel = towns.find(t => t.id === 'aurel');
+  if (a !== aurel && b !== aurel && aurel) legs.push(a, aurel, b);
+  else legs.push(a, b);
+  const pts = [{ x: a.x, y: a.y }];
+  for (let i = 0; i < legs.length - 1; i++) {
+    const p = legs[i], q = legs[i + 1];
+    const steps = 8;
+    for (let s = 1; s <= steps; s++) {
+      const t = s / steps;
+      pts.push({ x: lerp(p.x, q.x, t), y: lerp(p.y, q.y, t) });
+    }
+  }
+  return pts;
+}
+
+function updateCaravans(dt) {
+  for (let i = caravans.length - 1; i >= 0; i--) {
+    const c = caravans[i];
+    const target = c.path[c.seg + 1];
+    if (!target) { arriveCaravan(c); caravans.splice(i, 1); continue; }
+    const dx = target.x - c.x, dy = target.y - c.y;
+    const d = Math.hypot(dx, dy) || 1;
+    c.x += (dx / d) * c.speed * dt;
+    c.y += (dy / d) * c.speed * dt;
+    if (d < 6) c.seg++;
+  }
+}
+
+function arriveCaravan(c) {
+  let dest = null, best = 1e9;
+  for (const t of towns) {
+    const d = dist(t.x, t.y, c.x, c.y);
+    if (d < best) { best = d; dest = t; }
+  }
+  if (!dest || best > 130) return;
+  for (const k in c.cargo) {
+    dest.stock[k] = (dest.stock[k] || 0) + c.cargo[k];
+    if (dest.stock[k] > dest.target[k] * 2.6) dest.stock[k] = dest.target[k] * 2.6;
+  }
+  refreshPrices(dest);
+}
+
+/* ---------------- 11. inimigos ---------------- */
+const BANDIT_NAMES = ['Saqueador', 'Salteador', 'Desertor', 'Pilhador'];
+function spawnBandit(x, y) {
+  enemies.push({
+    x, y, hp: 30, maxHp: 30, atk: 7, def: 0, fac: null, kind: 'bandit',
+    name: pick(BANDIT_NAMES), speed: 30 + rnd(-6, 10),
+    cd: rnd(0.3, 1.2), aggro: false, wanderT: rnd(1, 3), wx: x, wy: y
+  });
+}
+function spawnFactionPatrol(town) {
+  const ang = rnd(0, Math.PI * 2), r = rnd(30, 90);
+  enemies.push({
+    x: town.x + Math.cos(ang) * r, y: town.y + Math.sin(ang) * r,
+    hp: 44, maxHp: 44, atk: 9, def: 2, fac: town.fac, kind: 'patrol',
+    name: 'Patrulha ' + FACTIONS[town.fac].name.split(' ').pop(),
+    speed: 26, cd: 1, aggro: false, wanderT: 2,
+    wx: town.x, wy: town.y, home: town
+  });
+}
+
+function seedEnemies() {
+  let tries = 0;
+  while (enemies.length < 26 && tries < 900) {
+    tries++;
+    const tx = rndInt(6, W - 7), ty = rndInt(6, H - 7);
+    if (!walkable(tx, ty)) continue;
+    const px = tx * TS + 8, py = ty * TS + 8;
+    if (dist(px, py, player.x, player.y) < 180) continue;
+    let tooClose = false;
+    for (const t of towns) if (dist(px, py, t.x, t.y) < 110) tooClose = true;
+    if (tooClose) continue;
+    spawnBandit(px, py);
+  }
+  for (const t of towns) if (!t.neutral) spawnFactionPatrol(t);
+}
+
+/* ---------------- 12. soldados ---------------- */
+function addSoldier(type) {
+  const base = type === 'veteran' ? { hp: 55, atk: 11 } : { hp: 36, atk: 7 };
+  party.push({
+    x: player.x + rnd(-18, 18), y: player.y + rnd(-18, 18),
+    hp: base.hp, maxHp: base.hp, atk: base.atk, def: 1, cd: rnd(0, 1),
+    veteran: type === 'veteran',
+    name: type === 'veteran' ? 'Veterano' : 'Miliciano', target: null
+  });
+}
+
+/* ---------------- 13. acampamento ---------------- */
+const CAMP_MODULES = {
+  store:    { name: 'Armazém',   cost: { gold: 180, tools: 3 },   desc: '+40 de capacidade de carga.' },
+  farm:     { name: 'Roça',      cost: { gold: 220, wheat: 8 },   desc: '+2 pães e +6 trigo por dia.' },
+  wall:     { name: 'Paliçada',  cost: { gold: 260, iron: 6 },    desc: 'Reduz perdas de saque pela metade.' },
+  barracks: { name: 'Quartel',   cost: { gold: 340, leather: 6 }, desc: '+4 de limite de tropa.' },
+  market:   { name: 'Feira',     cost: { gold: 400, cloth: 6 },   desc: 'Compra 5% mais barato.' }
+};
+
+function placeCamp() {
+  if (nearTown) { log('Não é possível acampar dentro de uma cidade.', 'warn'); return; }
+  if (player.gold < 120) { log('Precisa de 120 moedas para levantar um acampamento.', 'warn'); return; }
+  if (camps.length >= 3) { log('Limite de 3 acampamentos.', 'warn'); return; }
+  for (const c of camps) if (dist(c.x, c.y, player.x, player.y) < 120) { log('Já existe um acampamento perto.', 'warn'); return; }
+  player.gold -= 120;
+  camps.push({
+    x: player.x, y: player.y,
+    modules: { store: false, farm: false, wall: false, barracks: false, market: false },
+    stock: { wheat: 0, bread: 0 }, workers: 1,
+    name: 'Acampamento ' + (camps.length + 1)
+  });
+  log('Acampamento levantado. Pressione B para administrar.', 'good');
+}
+
+function troopLimit() {
+  let lim = 6;
+  for (const c of camps) if (c.modules.barracks) lim += 4;
+  return lim;
+}
+
+/* ---------------- 14. ciclo de dia ---------------- */
+function advanceDay() {
+  day++;
+  for (const t of towns) {
+    for (const it of t.produces) {
+      t.stock[it] = (t.stock[it] || 0) + rnd(6, 14) * (t.pop / 300);
+      if (t.stock[it] > t.target[it] * 2.6) t.stock[it] = t.target[it] * 2.6;
+    }
+    for (const it of t.consumes) {
+      t.stock[it] = Math.max(0, (t.stock[it] || 0) - rnd(4, 11) * (t.pop / 340));
+    }
+    refreshPrices(t);
+  }
+  if (party.length) {
+    const wage = party.reduce((s, x) => s + (x.veteran ? 14 : 8), 0);
+    if (player.gold >= wage) {
+      player.gold -= wage;
+      log(`Salários pagos: ${wage} moedas (${party.length} homens).`, 'gold');
+    } else {
+      const deserters = Math.max(1, Math.ceil(party.length * 0.34));
+      for (let i = 0; i < deserters; i++) party.pop();
+      log(`${deserters} homem(ns) desertaram por falta de pagamento.`, 'warn');
+    }
+  }
+  for (const c of camps) {
+    if (c.modules.farm) {
+      c.stock.bread += 2; c.stock.wheat += 6;
+      log(`${c.name}: +2 pães, +6 trigo.`, 'good');
+    }
+    if (Math.random() < (c.modules.wall ? 0.10 : 0.22)) {
+      const loss = c.modules.wall ? rnd(40, 90) : rnd(60, 200);
+      if (player.gold >= loss) { player.gold -= Math.round(loss); log(`Saque no ${c.name}: -${Math.round(loss)} moedas.`, 'warn'); }
+      else { c.stock.bread = Math.max(0, c.stock.bread - 2); log(`Saque no ${c.name}: estoque perdido.`, 'warn'); }
+    }
+  }
+  spawnCaravan();
+  if (enemies.length < 30 && Math.random() < 0.85) {
+    const t = pick(towns);
+    spawnBandit(t.x + rnd(-260, 260), t.y + rnd(-260, 260));
+  }
+  if (player.debt > 0) player.debt += Math.ceil(player.debt * 0.02);
+}
+
+/* ---------------- 15. colisão e movimento ---------------- */
+function tileBlocked(px, py) {
+  return !walkable(Math.floor(px / TS), Math.floor(py / TS));
+}
+function moveEntity(e, dx, dy, radius) {
+  const r = radius || 6;
+  const nx = e.x + dx;
+  if (!tileBlocked(nx - r, e.y - r) && !tileBlocked(nx + r, e.y - r) &&
+      !tileBlocked(nx - r, e.y + r) && !tileBlocked(nx + r, e.y + r)) e.x = nx;
+  const ny = e.y + dy;
+  if (!tileBlocked(e.x - r, ny - r) && !tileBlocked(e.x + r, ny - r) &&
+      !tileBlocked(e.x - r, ny + r) && !tileBlocked(e.x + r, ny + r)) e.y = ny;
+  e.x = clamp(e.x, TS, (W - 1) * TS);
+  e.y = clamp(e.y, TS, (H - 1) * TS);
+}
+
+/* ---------------- 16. entrada ---------------- */
+const keys = {};
+let interactQueued = false, buildQueued = false, attackQueued = false;
+
+window.addEventListener('keydown', e => {
+  const k = e.key.toLowerCase();
+  keys[k] = true;
+  if ([' ', 'arrowup', 'arrowdown', 'arrowleft', 'arrowright', 'tab'].includes(k)) e.preventDefault();
+  if (k === 'e') interactQueued = true;
+  if (k === 'b' || k === 'tab') buildQueued = true;
+  if (k === ' ') attackQueued = true;
+  if (k === 'escape') closePanel();
+});
+window.addEventListener('keyup', e => { keys[e.key.toLowerCase()] = false; });
+
+/* ---------------- 17. combate ---------------- */
+function damageEnemy(en, amount, fromPlayer) {
+  en.hp -= amount;
+  en.aggro = true;
+  if (en.hp > 0) return false;
+  const i = enemies.indexOf(en);
+  if (i >= 0) enemies.splice(i, 1);
+  const gold = Math.round(rnd(4, 14) + (en.kind === 'patrol' ? 6 : 0));
+  player.gold += gold;
+  player.kills++;
+  if (fromPlayer) log(`${en.name} caiu. +${gold} moedas.`, 'good');
+  if (en.fac) {
+    player.rep[en.fac] = Math.max(-100, player.rep[en.fac] - 12);
+    log(`A ${FACTIONS[en.fac].name} vai lembrar disso.`, 'warn');
+  }
+  if (Math.random() < 0.22) addItem(pick(['bread', 'leather', 'iron', 'medicine']), 1);
+  return true;
+}
+
+function playerAttack() {
+  if (player.atkCd > 0) return;
+  player.atkCd = 0.42;
+  player.attackAnim = 0.18;
+  for (const en of [...enemies]) {
+    if (dist(player.x, player.y, en.x, en.y) < 26) {
+      damageEnemy(en, Math.max(1, atkOf() - en.def + rndInt(-2, 2)), true);
+    }
+  }
+  if (nearCaravan && dist(player.x, player.y, nearCaravan.x, nearCaravan.y) < 32) raidCaravan(nearCaravan);
+}
+
+function raidCaravan(c) {
+  const i = caravans.indexOf(c);
+  if (i < 0) return;
+  const goldTake = Math.round(20 + c.cargoVal * 0.4);
+  let taken = 0;
+  for (const k in c.cargo) {
+    let q = c.cargo[k];
+    if (invWeight() + q * ITEMS[k].w > INV_CAP) q = Math.max(0, Math.floor((INV_CAP - invWeight()) / ITEMS[k].w));
+    if (q > 0) { addItem(k, q); taken += q; }
+  }
+  player.gold += goldTake;
+  player.caravansRaided++;
+  player.rep[c.owner] = Math.max(-100, player.rep[c.owner] - 25);
+  caravans.splice(i, 1);
+  log(`Caravana saqueada: +${goldTake} moedas, ${taken} unidades. A ${FACTIONS[c.owner].name} agora te caça.`, 'warn');
+}
+
+/* ---------------- 18. update ---------------- */
+function update(dt) {
+  gameTime += dt;
+  dayTime += dt / 90;
+  if (dayTime >= 1) { dayTime -= 1; advanceDay(); }
+
+  let mx = 0, my = 0;
+  if (keys['a'] || keys['arrowleft']) mx -= 1;
+  if (keys['d'] || keys['arrowright']) mx += 1;
+  if (keys['w'] || keys['arrowup']) my -= 1;
+  if (keys['s'] || keys['arrowdown']) my += 1;
+  const sprint = keys['shift'] && player.stamina > 2;
+  player.moving = mx !== 0 || my !== 0;
+  if (player.moving) {
+    const len = Math.hypot(mx, my) || 1;
+    mx /= len; my /= len;
+    const spd = sprint ? 104 : 62;
+    moveEntity(player, mx * spd * dt, my * spd * dt, 6);
+    if (mx !== 0) player.facing = mx > 0 ? 1 : -1;
+    if (sprint) player.stamina = Math.max(0, player.stamina - 22 * dt);
+  } else {
+    player.stamina = Math.min(player.maxStamina, player.stamina + 16 * dt);
+  }
+
+  player.hunger = Math.max(0, player.hunger - dt * 0.55);
+  if (player.hunger <= 0) {
+    player.hp -= dt * 2.4;
+    if (Math.random() < dt * 0.4) log('Você está faminto. Coma algo.', 'warn');
+  } else if (player.hunger < 25) {
+    player.hp -= dt * 0.6;
+  } else if (player.hunger > 65) {
+    player.hp = Math.min(player.maxHp, player.hp + dt * 0.8);
+  }
+
+  player.atkCd = Math.max(0, player.atkCd - dt);
+  player.attackAnim = Math.max(0, player.attackAnim - dt);
+  if (attackQueued) { attackQueued = false; playerAttack(); }
+  if (keys[' '] && player.atkCd <= 0) playerAttack();
+
+  nearTown = null;
+  let bestD = 70;
+  for (const t of towns) {
+    const d = dist(player.x, player.y, t.x, t.y);
+    if (d < bestD) { bestD = d; nearTown = t; }
+  }
+  nearCamp = null;
+  for (const c of camps) if (dist(player.x, player.y, c.x, c.y) < 46) nearCamp = c;
+  nearCaravan = null;
+  for (const c of caravans) if (dist(player.x, player.y, c.x, c.y) < 44) nearCaravan = c;
+
+  if (interactQueued) {
+    interactQueued = false;
+    if (nearTown) openMarket(nearTown);
+    else if (nearCamp) openCamp(nearCamp);
+    else if (nearCaravan) log(`Caravana de ${FACTIONS[nearCaravan.owner].name} — ESPAÇO para saquear.`, 'warn');
+  }
+  if (buildQueued) {
+    buildQueued = false;
+    if (nearCamp) openCamp(nearCamp);
+    else placeCamp();
+  }
+
+  updateCaravans(dt);
+  updateEnemies(dt);
+  updateParty(dt);
+
+  if (player.hp <= 0) handleDeath();
+}
+
+function updateEnemies(dt) {
+  for (const en of enemies) {
+    en.cd = Math.max(0, en.cd - dt);
+    const dp = dist(en.x, en.y, player.x, player.y);
+    let target = null;
+
+    if (en.kind === 'patrol') {
+      let bestB = 1e9;
+      for (const o of enemies) {
+        if (o === en || o.kind !== 'bandit') continue;
+        const d2 = dist(en.x, en.y, o.x, o.y);
+        if (d2 < 110 && d2 < bestB) { bestB = d2; target = o; }
+      }
+      if (!target && player.rep[en.fac] < -25 && dp < 100) target = player;
+    } else if (dp < 110) {
+      target = player;
+    }
+
+    if (target) {
+      const dx = target.x - en.x, dy = target.y - en.y;
+      const d = Math.hypot(dx, dy) || 1;
+      if (d > 14) moveEntity(en, (dx / d) * en.speed * dt, (dy / d) * en.speed * dt, 5);
+      else if (en.cd <= 0) {
+        en.cd = 1.0;
+        if (target === player) {
+          const dmg = Math.max(1, en.atk - defOf() * 0.5 + rndInt(-2, 2));
+          player.hp -= dmg;
+          if (Math.random() < 0.5) log(`${en.name} te acerta: -${Math.round(dmg)} vida.`, 'warn');
+        } else {
+          damageEnemy(target, en.atk, false);
+        }
+      }
+    } else {
+      en.wanderT -= dt;
+      if (en.wanderT <= 0) {
+        en.wanderT = rnd(1.4, 3.4);
+        if (en.home) { en.wx = en.home.x + rnd(-70, 70); en.wy = en.home.y + rnd(-70, 70); }
+        else { en.wx = en.x + rnd(-60, 60); en.wy = en.y + rnd(-60, 60); }
+      }
+      const dx = en.wx - en.x, dy = en.wy - en.y;
+      const d = Math.hypot(dx, dy) || 1;
+      if (d > 8) moveEntity(en, (dx / d) * en.speed * 0.45 * dt, (dy / d) * en.speed * 0.45 * dt, 5);
+    }
+  }
+}
+
+function updateParty(dt) {
+  for (const s of party) {
+    s.cd = Math.max(0, s.cd - dt);
+    if (!s.target || s.target.hp <= 0 || enemies.indexOf(s.target) < 0) {
+      s.target = null;
+      let best = 1e9;
+      for (const en of enemies) {
+        const d = dist(s.x, s.y, en.x, en.y);
+        if (d < 140 && d < best) { best = d; s.target = en; }
+      }
+    }
+    if (s.target) {
+      const dx = s.target.x - s.x, dy = s.target.y - s.y;
+      const d = Math.hypot(dx, dy) || 1;
+      if (d > 16) moveEntity(s, (dx / d) * 52 * dt, (dy / d) * 52 * dt, 5);
+      else if (s.cd <= 0) {
+        s.cd = 0.75;
+        damageEnemy(s.target, Math.max(1, s.atk - s.target.def), false);
+      }
+    } else {
+      const dx = player.x - s.x, dy = player.y - s.y;
+      const d = Math.hypot(dx, dy) || 1;
+      if (d > 26) moveEntity(s, (dx / d) * 58 * dt, (dy / d) * 58 * dt, 5);
+    }
+  }
+}
+
+function handleDeath() {
+  const t = towns.reduce((a, b) => (dist(b.x, b.y, player.x, player.y) < dist(a.x, a.y, player.x, player.y) ? b : a));
+  const lost = Math.floor(player.gold * 0.5);
+  player.gold -= lost;
+  player.hp = Math.max(30, player.maxHp * 0.45);
+  player.hunger = Math.max(35, player.hunger);
+  player.x = t.x + 20; player.y = t.y + 20;
+  for (const k of Object.keys(player.inv)) if (Math.random() < 0.5) addItem(k, -Math.ceil(player.inv[k] / 2));
+  if (party.length) { party.pop(); log('Um homem foi perdido na fuga.', 'warn'); }
+  log(`Você caiu. Carregado até ${t.name}. Perdeu ${lost} moedas.`, 'warn');
+  log('Nada acabou. Recomece menor.', 'gold');
+}
+
+/* ---------------- 19. render ---------------- */
+const cv = document.getElementById('cv');
+const ctx = cv.getContext('2d');
+ctx.imageSmoothingEnabled = false;
+let camX = 0, camY = 0;
+
+const PAL = {
+  [T.WATER]:  ['#22405f', '#26476a', '#1d3a56'],
+  [T.SAND]:   ['#b9a878', '#c2b184', '#ad9c6e'],
+  [T.GRASS]:  ['#3b6b3a', '#41743f', '#356134'],
+  [T.FOREST]: ['#2a4d2e', '#26462a', '#2f5633'],
+  [T.MOUNT]:  ['#54595f', '#5d6268', '#4b4f55'],
+  [T.ROAD]:   ['#7c6b4e', '#86755a', '#716145'],
+  [T.TOWN]:   ['#6d6455', '#766c5c', '#655d4f'],
+  [T.FARM]:   ['#7d7a3c', '#878443', '#737034']
+};
+
+function drawTiles() {
+  const x0 = Math.floor(camX / TS), y0 = Math.floor(camY / TS);
+  const x1 = Math.ceil((camX + VW) / TS), y1 = Math.ceil((camY + VH) / TS);
+  for (let ty = y0; ty <= y1; ty++) {
+    for (let tx = x0; tx <= x1; tx++) {
+      if (!inBounds(tx, ty)) continue;
+      const t = tiles[idx(tx, ty)];
+      const pal = PAL[t] || PAL[T.GRASS];
+      const h = hash2(tx, ty);
+      const sx = Math.round(tx * TS - camX);
+      const sy = Math.round(ty * TS - camY);
+      ctx.fillStyle = pal[Math.floor(h * 3) % 3];
+      ctx.fillRect(sx, sy, TS, TS);
+
+      const h2 = hash2(tx * 7 + 3, ty * 11 + 5);
+      const dx = sx + Math.floor(h2 * 13), dy = sy + Math.floor(hash2(tx, ty + 9) * 13);
+
+      if (t === T.GRASS) {
+        ctx.fillStyle = h2 > 0.5 ? '#4a7d45' : '#335c33';
+        ctx.fillRect(dx, dy, 2, 1);
+        if (h2 > 0.85) { ctx.fillStyle = '#c8c060'; ctx.fillRect(dx, dy - 1, 1, 1); }
+      } else if (t === T.FOREST) {
+        ctx.fillStyle = '#1e3a22';
+        ctx.fillRect(sx + 4, sy + 6, 8, 7);
+        ctx.fillStyle = '#356038';
+        ctx.fillRect(sx + 5, sy + 3, 6, 6);
+        ctx.fillStyle = '#24452a';
+        ctx.fillRect(sx + 6, sy + 1, 4, 3);
+        ctx.fillStyle = '#4a3a24';
+        ctx.fillRect(sx + 7, sy + 12, 2, 3);
+      } else if (t === T.WATER) {
+        ctx.fillStyle = '#3a6288';
+        if (h2 > 0.55) ctx.fillRect(sx + 2 + Math.floor(h2 * 6), sy + 5, 4, 1);
+        if (h2 > 0.8) ctx.fillRect(sx + 4, sy + 10, 5, 1);
+      } else if (t === T.MOUNT) {
+        ctx.fillStyle = '#6e737a';
+        ctx.fillRect(sx + 3, sy + 5, 10, 7);
+        ctx.fillStyle = '#41454a';
+        ctx.fillRect(sx + 4, sy + 9, 8, 4);
+        ctx.fillStyle = '#8a9098';
+        ctx.fillRect(sx + 5, sy + 4, 3, 2);
+      } else if (t === T.ROAD) {
+        ctx.fillStyle = h2 > 0.5 ? '#94836a' : '#6a5c44';
+        ctx.fillRect(dx, dy, 3, 1);
+        if (h2 > 0.7) ctx.fillRect(sx + 2, sy + 12, 2, 1);
+      } else if (t === T.FARM) {
+        ctx.fillStyle = '#5f5c2c';
+        ctx.fillRect(sx + 2, sy + 4, 12, 1);
+        ctx.fillRect(sx + 2, sy + 9, 12, 1);
+        ctx.fillStyle = '#a8a552';
+        ctx.fillRect(dx, sy + 6, 1, 3);
+      } else if (t === T.SAND) {
+        ctx.fillStyle = '#cfbf90';
+        ctx.fillRect(dx, dy, 2, 1);
+      } else if (t === T.TOWN) {
+        ctx.fillStyle = '#5b5346';
+        ctx.fillRect(sx, sy, TS, 1);
+        ctx.fillRect(sx, sy, 1, TS);
+      }
+    }
+  }
+}
+
+function drawTowns() {
+  for (const t of towns) {
+    const sx = t.x - camX, sy = t.y - camY;
+    if (sx < -160 || sx > VW + 160 || sy < -160 || sy > VH + 160) continue;
+
+    ctx.fillStyle = 'rgba(0,0,0,.18)';
+    ctx.beginPath();
+    ctx.ellipse(sx, sy + 14, 46, 18, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.fillStyle = '#4b4438';
+    ctx.fillRect(sx - 46, sy - 4, 92, 3);
+
+    for (let i = 0; i < 9; i++) {
+      const h = hash2(t.tx * 13 + i, t.ty * 17 + i * 3);
+      const bx = sx - 40 + i * 10 + Math.floor(h * 4);
+      const by = sy - 18 - Math.floor(hash2(i, t.tx) * 16);
+      const bw = 8 + Math.floor(h * 5);
+      const bh = 7 + Math.floor(hash2(i * 3, t.ty) * 7);
+      ctx.fillStyle = '#6a5d4a';
+      ctx.fillRect(bx, by, bw, bh);
+      ctx.fillStyle = '#8a3f34';
+      ctx.fillRect(bx - 1, by - 3, bw + 2, 3);
+      ctx.fillStyle = '#2a2018';
+      ctx.fillRect(bx + 2, by + bh - 4, 2, 4);
+      if (h > 0.6) { ctx.fillStyle = '#f0c060'; ctx.fillRect(bx + bw - 3, by + 2, 2, 2); }
+    }
+
+    ctx.fillStyle = FACTIONS[t.fac].color;
+    ctx.fillRect(sx - 1, sy - 34, 2, 20);
+    ctx.fillRect(sx + 1, sy - 34, 10, 6);
+
+    ctx.font = '7px monospace';
+    ctx.textAlign = 'center';
+    ctx.fillStyle = 'rgba(0,0,0,.7)';
+    ctx.fillText(t.name, sx + 1, sy + 31);
+    ctx.fillStyle = FACTIONS[t.fac].color;
+    ctx.fillText(t.name, sx, sy + 30);
+  }
+  ctx.textAlign = 'left';
+}
+
+function drawCaravan(c) {
+  const sx = Math.round(c.x - camX), sy = Math.round(c.y - camY);
+  if (sx < -30 || sx > VW + 30 || sy < -30 || sy > VH + 30) return;
+  ctx.fillStyle = '#5a4530';
+  ctx.fillRect(sx - 7, sy - 2, 14, 7);
+  ctx.fillStyle = '#8a6a42';
+  ctx.fillRect(sx - 6, sy - 7, 12, 5);
+  ctx.fillStyle = '#3a2c1c';
+  ctx.fillRect(sx - 5, sy + 5, 3, 3);
+  ctx.fillRect(sx + 2, sy + 5, 3, 3);
+  ctx.fillStyle = '#4a3a2a';
+  ctx.fillRect(sx + 7, sy - 2, 7, 5);
+  ctx.fillRect(sx + 11, sy - 7, 3, 5);
+  ctx.fillStyle = FACTIONS[c.owner].color;
+  ctx.fillRect(sx - 6, sy - 12, 2, 6);
+  ctx.fillRect(sx - 4, sy - 12, 5, 3);
+}
+
+function drawPerson(x, y, bodyColor, skin, opts) {
+  const o = opts || {};
+  const sx = Math.round(x - camX), sy = Math.round(y - camY);
+  const bob = o.moving ? Math.round(Math.sin(gameTime * 12) * 1) : 0;
+  ctx.fillStyle = 'rgba(0,0,0,.3)';
+  ctx.fillRect(sx - 4, sy + 6, 9, 3);
+  ctx.fillStyle = '#3a3a44';
+  ctx.fillRect(sx - 3, sy + 2, 2, 5);
+  ctx.fillRect(sx + 1, sy + 2, 2, 5);
+  ctx.fillStyle = bodyColor;
+  ctx.fillRect(sx - 4, sy - 5 + bob, 8, 8);
+  ctx.fillStyle = skin;
+  ctx.fillRect(sx - 3, sy - 10 + bob, 6, 5);
+  ctx.fillStyle = o.hat || '#4a3524';
+  ctx.fillRect(sx - 3, sy - 11 + bob, 6, 2);
+  if (o.helmet) {
+    ctx.fillStyle = '#8fa7bd';
+    ctx.fillRect(sx - 4, sy - 12 + bob, 8, 3);
+  }
+  if (o.armed) {
+    const f = o.face || 1;
+    ctx.fillStyle = '#b8b8c4';
+    ctx.fillRect(sx + f * 4, sy - 6 + bob, 1, 8);
+    ctx.fillStyle = '#6a4a2a';
+    ctx.fillRect(sx + f * 4, sy + 1 + bob, 1, 2);
+  }
+  if (o.hp !== undefined && o.maxHp && o.hp < o.maxHp) {
+    const p = clamp(o.hp / o.maxHp, 0, 1);
+    ctx.fillStyle = '#301a1a';
+    ctx.fillRect(sx - 6, sy - 16, 12, 2);
+    ctx.fillStyle = p > 0.5 ? '#6fbf73' : p > 0.25 ? '#d9b44a' : '#d95c4a';
+    ctx.fillRect(sx - 6, sy - 16, Math.round(12 * p), 2);
+  }
+}
+
+function drawEntities() {
+  for (const c of caravans) drawCaravan(c);
+
+  for (const c of camps) {
+    const sx = Math.round(c.x - camX), sy = Math.round(c.y - camY);
+    ctx.fillStyle = '#4a3a26';
+    ctx.fillRect(sx - 9, sy - 6, 18, 12);
+    ctx.fillStyle = '#8a6a42';
+    ctx.fillRect(sx - 9, sy - 9, 18, 4);
+    ctx.fillStyle = '#d9b44a';
+    ctx.fillRect(sx - 2, sy - 7, 3, 3);
+    if (c.modules.wall) {
+      ctx.fillStyle = '#6a5d4a';
+      ctx.fillRect(sx - 14, sy - 3, 3, 9);
+      ctx.fillRect(sx + 11, sy - 3, 3, 9);
+    }
+    if (c.modules.farm) {
+      ctx.fillStyle = '#7d7a3c';
+      ctx.fillRect(sx + 12, sy + 2, 12, 7);
+    }
+  }
+
+  for (const en of enemies) {
+    const col = en.kind === 'patrol' ? FACTIONS[en.fac].color : '#8a4a3a';
+    drawPerson(en.x, en.y, col, '#c39872', {
+      armed: true, helmet: en.kind === 'patrol', hat: '#2a2018',
+      hp: en.hp, maxHp: en.maxHp, moving: true, face: -1
+    });
+  }
+
+  for (const s of party) {
+    drawPerson(s.x, s.y, s.veteran ? '#7a5a9a' : '#4a6a8a', '#c39872', {
+      armed: true, helmet: s.veteran, hat: '#3a3a44',
+      hp: s.hp, maxHp: s.maxHp, moving: true, face: player.facing
+    });
+  }
+
+  drawPerson(player.x, player.y, '#b8552f', '#d8a878', {
+    armed: true, hat: '#2a2018', moving: player.moving,
+    face: player.facing, hp: player.hp, maxHp: player.maxHp
+  });
+
+  if (player.attackAnim > 0) {
+    const sx = Math.round(player.x - camX), sy = Math.round(player.y - camY);
+    ctx.strokeStyle = 'rgba(255,240,200,.85)';
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.arc(sx, sy - 2, 12, -1.0 + player.facing * 1.2, 1.0 + player.facing * 1.2);
+    ctx.stroke();
+  }
+}
+
+function bar(x, y, w, h, pct, col) {
+  ctx.fillStyle = '#1a1a20';
+  ctx.fillRect(x, y, w, h);
+  ctx.fillStyle = col;
+  ctx.fillRect(x, y, Math.round(w * clamp(pct, 0, 1)), h);
+  ctx.strokeStyle = 'rgba(0,0,0,.6)';
+  ctx.strokeRect(x + 0.5, y + 0.5, w - 1, h - 1);
+}
+
+let minimapCache = null;
+function buildMinimapCache() {
+  const mc = document.createElement('canvas');
+  mc.width = W; mc.height = H;
+  const m = mc.getContext('2d');
+  const col = {
+    [T.WATER]: '#1b3350', [T.SAND]: '#b9a878', [T.GRASS]: '#2f5c30',
+    [T.FOREST]: '#1f4024', [T.MOUNT]: '#4a4e54', [T.ROAD]: '#8a7757',
+    [T.TOWN]: '#a08a63', [T.FARM]: '#6f6c34'
+  };
+  for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) {
+    m.fillStyle = col[tiles[idx(x, y)]] || '#000';
+    m.fillRect(x, y, 1, 1);
+  }
+  minimapCache = mc;
+}
+
+function drawMinimap() {
+  if (!minimapCache) return;
+  const mw = 72, mh = Math.round(72 * H / W);
+  const mx = VW - mw - 6, my = VH - mh - 6;
+  ctx.globalAlpha = 0.85;
+  ctx.drawImage(minimapCache, mx, my, mw, mh);
+  ctx.globalAlpha = 1;
+  ctx.strokeStyle = '#3a4550';
+  ctx.strokeRect(mx + 0.5, my + 0.5, mw - 1, mh - 1);
+  for (const t of towns) {
+    ctx.fillStyle = FACTIONS[t.fac].color;
+    ctx.fillRect(mx + (t.tx / W) * mw - 1, my + (t.ty / H) * mh - 1, 3, 3);
+  }
+  for (const c of caravans) {
+    ctx.fillStyle = '#f0c060';
+    ctx.fillRect(mx + (c.x / (W * TS)) * mw, my + (c.y / (H * TS)) * mh, 1, 1);
+  }
+  ctx.fillStyle = '#ffffff';
+  ctx.fillRect(mx + (player.x / (W * TS)) * mw - 1, my + (player.y / (H * TS)) * mh - 1, 2, 2);
+}
+
+function drawHUD() {
+  ctx.font = '7px monospace';
+  ctx.textAlign = 'left';
+  bar(6, 6, 70, 5, player.hp / player.maxHp, '#c04a3a');
+  bar(6, 13, 70, 4, player.stamina / player.maxStamina, '#4a8ac0');
+  bar(6, 19, 70, 4, player.hunger / 100, '#c9a13a');
+  ctx.fillStyle = '#cfd8e0';
+  ctx.fillText('VIDA', 79, 11);
+  ctx.fillText('FÔLEGO', 79, 18);
+  ctx.fillText('FOME', 79, 25);
+
+  ctx.textAlign = 'right';
+  ctx.fillStyle = '#f0c060';
+  ctx.fillText(`${Math.floor(player.gold)} moedas`, VW - 6, 12);
+  ctx.fillStyle = '#b9c6d2';
+  ctx.fillText(`Dia ${day}`, VW - 6, 22);
+  const hh = Math.floor(dayTime * 24);
+  ctx.fillText(`${String(hh).padStart(2, '0')}:00`, VW - 6, 32);
+  if (player.debt > 0) {
+    ctx.fillStyle = '#ff9b7a';
+    ctx.fillText(`Dívida ${Math.round(player.debt)}`, VW - 6, 42);
+  }
+
+  ctx.textAlign = 'left';
+  ctx.fillStyle = invWeight() > INV_CAP * 0.9 ? '#ff9b7a' : '#9fb0bf';
+  ctx.fillText(`Carga ${Math.round(invWeight())}/${INV_CAP}`, 6, VH - 18);
+  ctx.fillStyle = '#9fb0bf';
+  ctx.fillText(`Tropa ${party.length}/${troopLimit()}`, 6, VH - 10);
+
+  drawMinimap();
+
+  ctx.textAlign = 'center';
+  ctx.font = '8px monospace';
+  let prompt = null;
+  if (nearTown) prompt = `E — Mercado de ${nearTown.name}`;
+  else if (nearCamp) prompt = `E — Administrar ${nearCamp.name}`;
+  else if (nearCaravan) prompt = 'ESPAÇO — Saquear caravana';
+  if (prompt) {
+    const w = ctx.measureText(prompt).width + 12;
+    ctx.fillStyle = 'rgba(12,16,20,.82)';
+    ctx.fillRect(VW / 2 - w / 2, VH - 44, w, 14);
+    ctx.fillStyle = '#f0c060';
+    ctx.fillText(prompt, VW / 2, VH - 34);
+  }
+  if (player.hunger < 20) {
+    ctx.fillStyle = '#ff9b7a';
+    ctx.fillText('FAMINTO — compre pão no mercado', VW / 2, 40);
+  }
+  ctx.textAlign = 'left';
+}
+
+function render() {
+  camX = clamp(player.x - VW / 2, 0, W * TS - VW);
+  camY = clamp(player.y - VH / 2, 0, H * TS - VH);
+  ctx.fillStyle = '#16202a';
+  ctx.fillRect(0, 0, VW, VH);
+  drawTiles();
+  drawTowns();
+  drawEntities();
+
+  const dark = clamp(Math.cos((dayTime - 0.25) * Math.PI * 2) * 0.5 + 0.5, 0, 1);
+  const alpha = clamp((dark - 0.45) * 0.85, 0, 0.55);
+  if (alpha > 0.01) {
+    ctx.fillStyle = `rgba(12,18,44,${alpha})`;
+    ctx.fillRect(0, 0, VW, VH);
+  }
+  drawHUD();
+}
+
+/* ---------------- 20. comércio ---------------- */
+let tradeQty = 1;
+let nearestPanelTown = null;
+
+function traderDiscount() {
+  let d = 1;
+  if (player.trait === 'trader') d -= 0.06;
+  if (nearCamp && nearCamp.modules.market) d -= 0.05;
+  return d;
+}
+function buyCost(town, id) { return Math.max(1, Math.ceil(town.prices[id] * 1.10 * traderDiscount())); }
+function sellGain(town, id) {
+  let m = 0.88;
+  if (player.trait === 'trader') m += 0.06;
+  if (player.trait === 'farmer' && ITEMS[id].cat === 'food') m += 0.22;
+  return Math.max(1, Math.floor(town.prices[id] * m));
+}
+
+function doBuy(town, id, qty) {
+  if (!town) return;
+  const total = buyCost(town, id) * qty;
+  if (player.gold < total) { log('Ouro insuficiente.', 'warn'); return; }
+  if ((town.stock[id] || 0) < qty) { log('A cidade não tem esse estoque.', 'warn'); return; }
+  if (invWeight() + qty * ITEMS[id].w > INV_CAP) { log('Sua carga está cheia.', 'warn'); return; }
+  player.gold -= total;
+  town.stock[id] -= qty;
+  addItem(id, qty);
+  refreshPrices(town);
+  log(`Comprou ${qty}x ${ITEMS[id].name} por ${total} moedas.`, 'gold');
+  if (nearestPanelTown === town) openMarket(town, true);
+}
+
+function doSell(town, id, qty) {
+  if (!town) return;
+  if (invCount(id) < qty) { log('Você não tem isso.', 'warn'); return; }
+  const total = sellGain(town, id) * qty;
+  player.gold += total;
+  player.goldFromTrade += total;
+  town.stock[id] = Math.min(town.target[id] * 2.6, (town.stock[id] || 0) + qty);
+  addItem(id, -qty);
+  refreshPrices(town);
+  log(`Vendeu ${qty}x ${ITEMS[id].name} por ${total} moedas.`, 'gold');
+  if (nearestPanelTown === town) openMarket(town, true);
+}
+
+function useItem(id) {
+  const it = ITEMS[id];
+  if (!it.use || invCount(id) <= 0) return;
+  if (it.use.hp) { player.hp = Math.min(player.maxHp, player.hp + it.use.hp); log(`Usou ${it.name}: +${it.use.hp} vida.`, 'good'); }
+  if (it.use.hunger) { player.hunger = Math.min(100, player.hunger + it.use.hunger); log(`Comeu ${it.name}: +${it.use.hunger} fome.`, 'good'); }
+  addItem(id, -1);
+}
+
+function equipGear(id) {
+  const g = ITEMS[id].gear;
+  if (!g || invCount(id) <= 0) return;
+  if (g === 'weapon') {
+    if (player.weapon >= 1) { log('Já está equipado com uma espada.', 'warn'); return; }
+    player.weapon = 1; addItem(id, -1);
+    log('Espada equipada. Dano +5.', 'good');
+  } else {
+    if (player.armor >= 1) { log('Já está usando peitoral.', 'warn'); return; }
+    player.armor = 1; addItem(id, -1);
+    log('Peitoral equipado. Defesa +3.', 'good');
+  }
+}
+
+/* ---------------- 21. painéis ---------------- */
+function openPanel(html) {
+  document.getElementById('panelBody').innerHTML = html;
+  document.getElementById('panelOverlay').classList.add('on');
+  paused = true;
+}
+function closePanel() {
+  const o = document.getElementById('panelOverlay');
+  if (o) o.classList.remove('on');
+  nearestPanelTown = null;
+  paused = false;
+}
+
+function openMarket(town, silent) {
+  if (!town) return;
+  if (!silent) nearestPanelTown = town;
+  const rows = ITEM_IDS.map(id => {
+    const it = ITEMS[id];
+    const stock = Math.floor(town.stock[id] || 0);
+    const buy = buyCost(town, id), sell = sellGain(town, id);
+    const have = invCount(id);
+    const cls = stock < town.target[id] * 0.5 ? 'deficit' : stock > town.target[id] * 1.4 ? 'surplus' : '';
+    const canBuy = player.gold >= buy * tradeQty && stock >= tradeQty && invWeight() + tradeQty * it.w <= INV_CAP;
+    const canSell = have >= tradeQty;
+    return `<tr class="${cls}">
+      <td>${it.name}</td>
+      <td class="num">${stock}</td>
+      <td class="num">${buy}</td>
+      <td class="num">${sell}</td>
+      <td class="num">${have}</td>
+      <td class="num">
+        <button class="btn buy" data-buy="${id}" ${canBuy ? '' : 'disabled'}>+${tradeQty}</button>
+        <button class="btn sell" data-sell="${id}" ${canSell ? '' : 'disabled'}>-${tradeQty}</button>
+      </td></tr>`;
+  }).join('');
+
+  const rep = player.rep[town.fac];
+  const repTxt = rep > 20 ? 'aliado' : rep < -20 ? 'hostil' : 'neutro';
+  const recCost = 80;
+  const qbtn = q => `<button class="btn" data-qty="${q}" style="${tradeQty === q ? 'border-color:#f0c060;color:#f0c060' : ''}">${q}</button>`;
+
+  openPanel(`
+    <h2>${town.name}</h2>
+    <div class="sub">${FACTIONS[town.fac].name} · ${town.neutral ? 'cidade franca' : 'território de facção'} ·
+      sua reputação: <span style="color:${rep < -20 ? '#ff9b7a' : rep > 20 ? '#8fd9a0' : '#8ea3b8'}">${rep} (${repTxt})</span></div>
+    <div class="row" style="margin-bottom:8px">
+      <span class="tag">quantidade</span>${qbtn(1)}${qbtn(5)}${qbtn(10)}
+      <span style="margin-left:auto;color:#f0c060">${Math.floor(player.gold)} moedas</span>
+    </div>
+    <table>
+      <tr><th>Item</th><th class="num">Estoque</th><th class="num">Compra</th><th class="num">Venda</th><th class="num">Sua</th><th class="num">Ação</th></tr>
+      ${rows}
+    </table>
+    <div class="sub" style="margin-top:6px">
+      Vermelho = a cidade está com falta (bom para vender). Verde = sobra (bom para comprar).
+    </div>
+    <h3>Serviços</h3>
+    <div class="row">
+      <button class="btn gold" data-recruit="militia" ${player.gold >= recCost && party.length < troopLimit() ? '' : 'disabled'}>Miliciano — ${recCost} moedas</button>
+      <button class="btn gold" data-recruit="veteran" ${player.gold >= 180 && party.length < troopLimit() ? '' : 'disabled'}>Veterano — 180 moedas</button>
+      <button class="btn" data-fix ${player.gold >= 12 ? '' : 'disabled'}>Curativo — 12 moedas</button>
+      <button class="btn" data-routes>Melhores rotas agora</button>
+    </div>
+    ${player.debt > 0 ? `<div class="sub" style="margin-top:10px;color:#ff9b7a">Dívida: ${Math.round(player.debt)} moedas (juros 2% ao dia).</div>
+      <button class="btn gold" data-debt ${player.gold >= player.debt ? '' : 'disabled'}>Pagar dívida</button>` : ''}
+    <div style="margin-top:14px"><button class="btn" data-close>Fechar  [ESC]</button></div>
+  `);
+}
+
+function openRoutes() {
+  const list = [];
+  for (const id of ITEM_IDS) {
+    let buyTown = null, buyVal = 1e9, sellTown = null, sellVal = -1;
+    for (const t of towns) {
+      if ((t.stock[id] || 0) >= 3) {
+        const b = buyCost(t, id);
+        if (b < buyVal) { buyVal = b; buyTown = t; }
+      }
+      const s = sellGain(t, id);
+      if (s > sellVal) { sellVal = s; sellTown = t; }
+    }
+    if (!buyTown || !sellTown || buyTown === sellTown) continue;
+    const spread = sellVal - buyVal;
+    if (spread <= 0) continue;
+    list.push({ id, buyTown, buyVal, sellTown, sellVal, spread });
+  }
+  list.sort((a, b) => b.spread - a.spread);
+  const top = list.slice(0, 6);
+
+  const rows = top.map(r => `<tr>
+    <td>${ITEMS[r.id].name}</td>
+    <td style="color:${FACTIONS[r.buyTown.fac].color}">${r.buyTown.name}</td>
+    <td class="num">${r.buyVal}</td>
+    <td style="color:${FACTIONS[r.sellTown.fac].color}">${r.sellTown.name}</td>
+    <td class="num">${r.sellVal}</td>
+    <td class="num" style="color:#8fd9a0">+${r.spread * 10}</td>
+  </tr>`).join('') || '<tr><td colspan="6" class="sub">Nenhuma rota lucrativa agora. As caravanas nivelaram os preços.</td></tr>';
+
+  openPanel(`
+    <h2>Rotas comerciais</h2>
+    <div class="sub">Diferença de preço por unidade entre a cidade mais barata e a que mais paga.
+      Lucro estimado em 10 unidades, já com a sua margem de negociação.</div>
+    <table>
+      <tr><th>Item</th><th>Comprar em</th><th class="num">Preço</th><th>Vender em</th><th class="num">Preço</th><th class="num">Lucro/10</th></tr>
+      ${rows}
+    </table>
+    <div class="sub" style="margin-top:8px">
+      Cuidado: o preço cai quando você vende muito, e as caravanas dos NPCs também fecham essas rotas.
+      O que sobra é risco — bandidos no caminho.
+    </div>
+    <div style="margin-top:14px"><button class="btn" data-back>Voltar ao mercado</button></div>
+  `);
+}
+
+function openCamp(camp) {
+  if (!camp) return;
+  const mods = Object.keys(CAMP_MODULES).map(k => {
+    const m = CAMP_MODULES[k];
+    const built = camp.modules[k];
+    const costTxt = Object.keys(m.cost).map(c => `${m.cost[c]} ${c === 'gold' ? 'moedas' : ITEMS[c].name.toLowerCase()}`).join(' + ');
+    const afford = player.gold >= (m.cost.gold || 0) && Object.keys(m.cost).every(c => c === 'gold' || invCount(c) >= m.cost[c]);
+    return `<tr>
+      <td>${m.name}</td>
+      <td class="sub" style="margin:0">${m.desc}</td>
+      <td class="num">${built ? '<span style="color:#8fd9a0">construído</span>' :
+        `<button class="btn gold" data-mod="${k}" ${afford ? '' : 'disabled'}>${costTxt}</button>`}</td></tr>`;
+  }).join('');
+
+  openPanel(`
+    <h2>${camp.name}</h2>
+    <div class="sub">Estruturas exigem gente. Acampamento vazio vira ruína.</div>
+    <div class="row" style="margin-bottom:10px">
+      <span class="tag">${camp.stock.bread} pães · ${camp.stock.wheat} trigo</span>
+      <span class="tag">tropa ${party.length}/${troopLimit()}</span>
+      <span class="tag" style="margin-left:auto;color:#f0c060">${Math.floor(player.gold)} moedas</span>
+    </div>
+    <table>${mods}</table>
+    <h3>Estoque</h3>
+    <div class="row">
+      <button class="btn" data-collect="bread" ${camp.stock.bread > 0 ? '' : 'disabled'}>Pegar pães</button>
+      <button class="btn" data-collect="wheat" ${camp.stock.wheat > 0 ? '' : 'disabled'}>Pegar trigo</button>
+      <button class="btn" data-store ${invCount('bread') >= 5 ? '' : 'disabled'}>Guardar 5 pães</button>
+    </div>
+    <div style="margin-top:14px"><button class="btn" data-close>Fechar  [ESC]</button></div>
+  `);
+}
+
+function openInventory() {
+  const rows = Object.keys(player.inv).map(id => {
+    const it = ITEMS[id];
+    const use = it.use ? `<button class="btn" data-use="${id}">Usar</button>` : '';
+    const equip = it.gear ? `<button class="btn" data-equip="${id}">Equipar</button>` : '';
+    return `<tr><td>${it.name}</td><td class="num">${player.inv[id]}</td><td class="num">${use}${equip}</td></tr>`;
+  }).join('') || '<tr><td colspan="3" class="sub">Mochila vazia.</td></tr>';
+
+  const partyRows = party.length
+    ? party.map(s => `<tr><td>${s.name}</td><td class="num">${Math.round(s.hp)}/${s.maxHp}</td></tr>`).join('')
+    : '<tr><td colspan="2" class="sub">Nenhum homem sob seu comando.</td></tr>';
+
+  openPanel(`
+    <h2>Mochila</h2>
+    <div class="sub">Carga ${Math.round(invWeight())}/${INV_CAP} · Arma nível ${player.weapon} · Armadura nível ${player.armor}</div>
+    <table>${rows}</table>
+    <h3>Sua tropa</h3>
+    <table>${partyRows}</table>
+    <h3>Reputação</h3>
+    <table>${Object.keys(FACTIONS).map(f => `<tr><td style="color:${FACTIONS[f].color}">${FACTIONS[f].name}</td><td class="num">${player.rep[f]}</td></tr>`).join('')}</table>
+    <h3>Registro</h3>
+    <div class="sub">Abates ${player.kills} · Caravanas saqueadas ${player.caravansRaided} · Ouro em comércio ${Math.round(player.goldFromTrade)}</div>
+    <div style="margin-top:14px"><button class="btn" data-close>Fechar  [ESC]</button></div>
+  `);
+}
+
+document.addEventListener('click', e => {
+  const el = e.target.closest('button');
+  if (!el) return;
+  const d = el.dataset;
+
+  if (d.qty) { tradeQty = parseInt(d.qty, 10); if (nearestPanelTown) openMarket(nearestPanelTown, true); return; }
+  if (d.buy) { doBuy(nearestPanelTown, d.buy, tradeQty); return; }
+  if (d.sell) { doSell(nearestPanelTown, d.sell, tradeQty); return; }
+  if (d.recruit) {
+    const vet = d.recruit === 'veteran';
+    const cost = vet ? 180 : 80;
+    if (player.gold < cost) return;
+    if (party.length >= troopLimit()) { log('Limite de tropa atingido. Construa um quartel.', 'warn'); return; }
+    player.gold -= cost;
+    addSoldier(vet ? 'veteran' : 'militia');
+    log(`${vet ? 'Veterano' : 'Miliciano'} contratado por ${cost} moedas.`, 'good');
+    if (nearestPanelTown) openMarket(nearestPanelTown, true);
+    return;
+  }
+  if (d.fix !== undefined) {
+    if (player.gold < 12) return;
+    player.gold -= 12;
+    player.hp = Math.min(player.maxHp, player.hp + 45);
+    log('Curativo feito: +45 vida.', 'good');
+    if (nearestPanelTown) openMarket(nearestPanelTown, true);
+    return;
+  }
+  if (d.debt !== undefined) {
+    if (player.gold >= player.debt && player.debt > 0) {
+      const paid = Math.round(player.debt);
+      player.gold -= player.debt;
+      player.debt = 0;
+      player.rep.guilda += 10;
+      log(`Dívida de ${paid} moedas quitada.`, 'good');
+      if (nearestPanelTown) openMarket(nearestPanelTown, true);
+    }
+    return;
+  }
+  if (d.routes !== undefined) { openRoutes(); return; }
+  if (d.back !== undefined) { if (nearestPanelTown) openMarket(nearestPanelTown, true); else closePanel(); return; }
+  if (d.use) { useItem(d.use); openInventory(); return; }
+  if (d.equip) { equipGear(d.equip); openInventory(); return; }
+  if (d.mod) { buildModule(d.mod); return; }
+  if (d.collect) {
+    const camp = nearCamp;
+    if (camp && camp.stock[d.collect] > 0) {
+      addItem(d.collect, camp.stock[d.collect]);
+      log(`Coletou ${camp.stock[d.collect]}x ${ITEMS[d.collect].name}.`, 'good');
+      camp.stock[d.collect] = 0;
+      openCamp(camp);
+    }
+    return;
+  }
+  if (d.store !== undefined) {
+    if (nearCamp && invCount('bread') >= 5) { addItem('bread', -5); nearCamp.stock.bread += 5; openCamp(nearCamp); }
+    else log('Precisa de 5 pães.', 'warn');
+    return;
+  }
+  if (d.close !== undefined) closePanel();
+});
+
+function buildModule(key) {
+  const camp = nearCamp || camps.find(c => dist(c.x, c.y, player.x, player.y) < 46);
+  if (!camp) return;
+  const m = CAMP_MODULES[key];
+  for (const c in m.cost) {
+    if (c === 'gold') { if (player.gold < m.cost.gold) { log('Ouro insuficiente.', 'warn'); return; } }
+    else if (invCount(c) < m.cost[c]) { log(`Falta ${ITEMS[c].name}.`, 'warn'); return; }
+  }
+  player.gold -= m.cost.gold || 0;
+  for (const c in m.cost) if (c !== 'gold') addItem(c, -m.cost[c]);
+  camp.modules[key] = true;
+  log(`${m.name} construído em ${camp.name}.`, 'good');
+  openCamp(camp);
+}
+
+/* ---------------- 22. save / load ---------------- */
+const SAVE_KEY = 'rotas-quebradas-v1';
+
+function saveGame() {
+  try {
+    const data = {
+      day, dayTime,
+      player: {
+        x: player.x, y: player.y, hp: player.hp, maxHp: player.maxHp,
+        stamina: player.stamina, hunger: player.hunger, gold: player.gold,
+        debt: player.debt, inv: player.inv, weapon: player.weapon, armor: player.armor,
+        rep: player.rep, origin: player.origin, trait: player.trait, bonusAtk: player.bonusAtk,
+        kills: player.kills, caravansRaided: player.caravansRaided, goldFromTrade: player.goldFromTrade
+      },
+      towns: towns.map(t => ({ id: t.id, stock: t.stock })),
+      party: party.map(s => ({ hp: s.hp, maxHp: s.maxHp, atk: s.atk, veteran: s.veteran, name: s.name })),
+      camps: camps.map(c => ({ x: c.x, y: c.y, modules: c.modules, stock: c.stock, name: c.name, workers: c.workers }))
+    };
+    localStorage.setItem(SAVE_KEY, JSON.stringify(data));
+  } catch (err) { /* localStorage indisponível */ }
+}
+
+function hasSave() {
+  try { return !!localStorage.getItem(SAVE_KEY); } catch (e) { return false; }
+}
+
+function loadGame() {
+  let data;
+  try { data = JSON.parse(localStorage.getItem(SAVE_KEY)); } catch (e) { return false; }
+  if (!data || !data.player) return false;
+
+  resetWorld();
+  generateWorld();
+  buildMinimapCache();
+
+  day = data.day || 1;
+  dayTime = data.dayTime || 0.3;
+  Object.assign(player, data.player);
+  player.moving = false;
+  player.attackAnim = 0;
+
+  for (const ts of data.towns || []) {
+    const t = towns.find(x => x.id === ts.id);
+    if (t) { t.stock = ts.stock; refreshPrices(t); }
+  }
+  party.length = 0;
+  for (const s of data.party || []) {
+    party.push({ x: player.x + rnd(-16, 16), y: player.y + rnd(-16, 16), hp: s.hp, maxHp: s.maxHp, atk: s.atk, def: 1, cd: 0, veteran: s.veteran, name: s.name, target: null });
+  }
+  camps.length = 0;
+  for (const c of data.camps || []) camps.push({ x: c.x, y: c.y, modules: c.modules, stock: c.stock, name: c.name, workers: c.workers });
+  seedEnemies();
+  for (let i = 0; i < 2; i++) spawnCaravan();
+  return true;
+}
+
+/* ---------------- 23. inicialização ---------------- */
+function resetWorld() {
+  towns.length = 0;
+  enemies.length = 0;
+  caravans.length = 0;
+  camps.length = 0;
+  party.length = 0;
+}
+
+let running = false;
+
+function startGame(originId, fromSave) {
+  document.getElementById('startOverlay').classList.remove('on');
+  document.getElementById('log').innerHTML = '';
+
+  if (fromSave && loadGame()) {
+    running = true;
+    log('Expedição retomada.', 'good');
+  } else {
+    resetWorld();
+    generateWorld();
+    buildMinimapCache();
+
+    Object.assign(player, {
+      hp: 100, maxHp: 100, stamina: 100, hunger: 100, gold: 60, debt: 0,
+      inv: {}, weapon: 0, armor: 0, atkCd: 0, facing: 1, moving: false, attackAnim: 0,
+      rep: { valdren: 0, guilda: 0, delta: 0, norte: 0, cinza: 0 },
+      origin: null, trait: null, bonusAtk: 0,
+      kills: 0, caravansRaided: 0, goldFromTrade: 0
+    });
+
+    const origin = ORIGINS.find(o => o.id === originId) || ORIGINS[3];
+    player.origin = origin.name;
+    origin.apply();
+
+    const vale = towns.find(t => t.id === 'vale');
+    player.x = vale.x + 40;
+    player.y = vale.y + 26;
+
+    day = 1; dayTime = 0.28;
+    seedEnemies();
+    for (let i = 0; i < 3; i++) spawnCaravan();
+    running = true;
+
+    log(`Você é ${origin.name.toLowerCase()}. O mundo não sabe seu nome.`, 'gold');
+    log('Trigo vale 8 no Vale e muito mais na Serra. Essa diferença é o jogo.', 'good');
+  }
+
+  setTimeout(() => log('WASD mover · E interagir · ESPAÇO atacar · B acampar · I mochila', ''), 400);
+  lastTs = performance.now();
+}
+
+function buildStartScreen() {
+  const list = document.getElementById('originList');
+  let html = '';
+  if (hasSave()) {
+    html += `<button class="origin" data-continue="1"><b>Continuar expedição</b><span class="pro">Retomar do último dia salvo.</span></button>`;
+  }
+  html += ORIGINS.map(o => `
+    <button class="origin" data-origin="${o.id}">
+      <b>${o.name}</b>
+      <span class="pro">+ ${o.pro}</span><br>
+      <span class="con">− ${o.con}</span>
+    </button>`).join('');
+  list.innerHTML = html;
+  list.addEventListener('click', e => {
+    const b = e.target.closest('button');
+    if (!b) return;
+    if (b.dataset.continue) startGame(null, true);
+    else startGame(b.dataset.origin, false);
+  });
+  document.getElementById('startOverlay').classList.add('on');
+}
+
+window.addEventListener('keydown', e => {
+  const k = e.key.toLowerCase();
+  if (k === 'i' && running && !paused) openInventory();
+});
+
+function resize() {
+  const vw = window.innerWidth, vh = window.innerHeight;
+  let scale = Math.min(vw / VW, vh / VH);
+  scale = Math.max(1, Math.floor(scale * 2) / 2);
+  cv.style.width = Math.round(VW * scale) + 'px';
+  cv.style.height = Math.round(VH * scale) + 'px';
+}
+window.addEventListener('resize', resize);
+
+/* ---------------- 24. loop ---------------- */
+let lastTs = performance.now();
+let saveTimer = 0;
+
+function frame(ts) {
+  requestAnimationFrame(frame);
+  const dtRaw = (ts - lastTs) / 1000;
+  lastTs = ts;
+  if (!running) return;
+  const dt = clamp(dtRaw, 0, 0.05);
+  if (!paused) {
+    update(dt);
+    saveTimer += dt;
+    if (saveTimer > 15) { saveTimer = 0; saveGame(); }
+  }
+  render();
+}
+
+/* ---------------- 25. boot ---------------- */
+resize();
+generateWorld();
+buildMinimapCache();
+buildStartScreen();
+player.x = 22 * TS + 8;
+player.y = 72 * TS + 8;
+requestAnimationFrame(frame);
+
+/* ---------------- 26. debug hook ---------------- */
+window.__RQ = {
+  player, towns, party, enemies, caravans, camps,
+  get day() { return day; },
+  get paused() { return paused; }
+};
