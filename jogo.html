@@ -1,0 +1,2423 @@
+import * as THREE from 'three';
+
+const host = document.querySelector('#world');
+const floatingLayer = document.querySelector('#floatingLayer');
+const scene = new THREE.Scene();
+scene.background = new THREE.Color('#82966d');
+scene.fog = new THREE.Fog('#82966d', 58, 115);
+
+const camera = new THREE.OrthographicCamera(-18, 18, 11, -11, 0.1, 200);
+const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: false });
+renderer.setPixelRatio(Math.min(devicePixelRatio, 1.8));
+renderer.setSize(innerWidth, innerHeight);
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+renderer.outputColorSpace = THREE.SRGBColorSpace;
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+renderer.toneMappingExposure = 1.22;
+host.appendChild(renderer.domElement);
+
+scene.add(new THREE.HemisphereLight(0xeaf1d9, 0x56614a, 2.15));
+const sun = new THREE.DirectionalLight(0xffe3aa, 3.2);
+sun.position.set(-24, 42, 18);
+sun.castShadow = true;
+sun.shadow.mapSize.set(2048, 2048);
+sun.shadow.camera.left = -55;
+sun.shadow.camera.right = 55;
+sun.shadow.camera.top = 55;
+sun.shadow.camera.bottom = -55;
+scene.add(sun);
+
+const mat = (color, roughness = 0.9) => new THREE.MeshStandardMaterial({ color, roughness });
+const mats = {
+  grass: mat('#81976a'),
+  darkgrass: mat('#70855e'),
+  stone: mat('#8e9388'),
+  lightstone: mat('#c4b99e'),
+  wood: mat('#79513b'),
+  darkwood: mat('#503c30'),
+  roof: mat('#714b3e'),
+  redroof: mat('#a45842'),
+  gold: mat('#d5b463'),
+  blue: mat('#647d88'),
+  metal: mat('#bbc1b5'),
+  leaf: mat('#4c6946'),
+  leaf2: mat('#668050'),
+  water: mat('#668b89'),
+  plaster: mat('#cbbd9e'),
+  glass: mat('#718a87'),
+  bannerBlue: mat('#476e83'),
+  bannerRed: mat('#a64536'),
+  darkstone: mat('#666e68'),
+  hay: mat('#c2a151'),
+  crystal: new THREE.MeshStandardMaterial({ color: '#9ed5ea', emissive: '#386f88', emissiveIntensity: 0.45, roughness: 0.3 })
+};
+
+const floor = new THREE.Mesh(new THREE.PlaneGeometry(150, 150), mats.grass);
+floor.rotation.x = -Math.PI / 2;
+floor.receiveShadow = true;
+floor.userData.ground = true;
+scene.add(floor);
+
+const grid = new THREE.GridHelper(72, 36, 0xffffff, 0xffffff);
+grid.position.y = 0.025;
+grid.material.transparent = true;
+grid.material.opacity = 0.065;
+scene.add(grid);
+
+function ribbon(points, width, color, y = 0.04) {
+  const curve = new THREE.CatmullRomCurve3(points.map(([x, z]) => new THREE.Vector3(x, y, z)));
+  const pts = curve.getPoints(70);
+  const verts = [];
+  for (let i = 0; i < pts.length; i++) {
+    const a = pts[Math.max(0, i - 1)];
+    const b = pts[Math.min(pts.length - 1, i + 1)];
+    const dx = b.x - a.x;
+    const dz = b.z - a.z;
+    const len = Math.hypot(dx, dz) || 1;
+    verts.push(
+      pts[i].x - (dz / len) * (width / 2), y, pts[i].z + (dx / len) * (width / 2),
+      pts[i].x + (dz / len) * (width / 2), y, pts[i].z - (dx / len) * (width / 2)
+    );
+  }
+  const ix = [];
+  for (let i = 0; i < pts.length - 1; i++) {
+    const n = i * 2;
+    ix.push(n, n + 1, n + 2, n + 1, n + 3, n + 2);
+  }
+  const g = new THREE.BufferGeometry();
+  g.setAttribute('position', new THREE.Float32BufferAttribute(verts, 3));
+  g.setIndex(ix);
+  g.computeVertexNormals();
+  const m = new THREE.Mesh(g, new THREE.MeshStandardMaterial({ color, roughness: 0.72, side: THREE.DoubleSide }));
+  m.receiveShadow = true;
+  scene.add(m);
+}
+
+ribbon([[-35, -16], [-25, -14], [-13, -16], [0, -18], [12, -15], [24, -17], [38, -15]], 2.4, '#b3a881');
+ribbon([[-42, 18], [-31, 15], [-22, 17], [-12, 20], [-1, 17], [11, 19], [22, 16], [35, 20], [45, 17]], 6.8, '#77866b', 0.012);
+ribbon([[-42, 18], [-31, 15], [-22, 17], [-12, 20], [-1, 17], [11, 19], [22, 16], [35, 20], [45, 17]], 4.5, '#507c80', 0.035);
+ribbon([[-36, -23], [-24, -21], [-15, -23], [-4, -19], [7, -22], [18, -20], [32, -24], [42, -21]], 1.4, '#c1b28a', 0.045);
+
+for (let i = 0; i < 22; i++) {
+  const a = (i / 22) * Math.PI * 2;
+  const r = 51 + (i % 3) * 3;
+  const hill = new THREE.Mesh(new THREE.SphereGeometry(1, 12, 8), mat(i % 2 ? '#788d65' : '#71875f'));
+  hill.position.set(Math.cos(a) * r, -0.2, Math.sin(a) * r);
+  hill.scale.set(8, 2.4, 5);
+  hill.receiveShadow = true;
+  scene.add(hill);
+}
+
+const entities = [];
+const projectiles = [];
+const flags = [];
+const ambientActors = [];
+const gatherNodes = [];
+
+let keep = null;
+let chosen = null;
+let buildMode = null;
+let ghost = null;
+let battle = false;
+let homeRaid = false;
+let homeRaidTriggered = false;
+let homeRaidEnemies = [];
+let conquered = false;
+let paused = false;
+let day = 1;
+let elapsed = 0;
+let postTutorialElapsed = 0;
+let resourceClock = 0;
+let toastClock = 0;
+let taxCooldown = 0;
+let taxCollectedCount = 0;
+
+let tutorialStep = 0;
+let tutorialDone = false;
+let missionIndex = 0;
+
+let cameraFocus = new THREE.Vector3(0, 0, 0);
+let cameraYaw = 0.72;
+let cameraRadius = 38;
+
+// Começo sem nada: todos os recursos zerados.
+const stock = { gold: 0, wood: 0, stone: 0, crystal: 0 };
+
+const unitDefs = {
+  swords: { label: 'Espadachim', cost: { gold: 60 }, hp: 110, damage: 17, range: 1.45, speed: 3.1, armor: 12, icon: '⚔' },
+  archer: { label: 'Arqueiro', cost: { gold: 85, wood: 15 }, hp: 75, damage: 13, range: 7, speed: 2.7, armor: 5, icon: '➶' },
+  pike: { label: 'Lanceiro', cost: { gold: 75, wood: 10 }, hp: 100, damage: 21, range: 1.6, speed: 2.8, armor: 10, icon: '♢' },
+  knight: { label: 'Cavaleiro', cost: { gold: 150 }, hp: 170, damage: 29, range: 1.8, speed: 4.1, armor: 24, icon: '♞' },
+  catapult: { label: 'Catapulta', cost: { gold: 180, wood: 100, stone: 70 }, hp: 250, damage: 82, range: 11, speed: 0.9, armor: 10, icon: '⛯' }
+};
+
+const buildingDefs = {
+  castle: { label: 'Castelo', icon: '♜', cost: {}, size: 8.2, hp: 2400, kind: 'keep', maxLevel: 4 },
+  house: { label: 'Casa', icon: '⌂', cost: { gold: 40, wood: 40 }, size: 3.4, hp: 430, kind: 'house' },
+  farm: { label: 'Fazenda', icon: '🌾', cost: { gold: 55, wood: 50 }, size: 4.5, hp: 480, kind: 'farm' },
+  lumber: { label: 'Serraria', icon: '▤', cost: { gold: 50, wood: 35 }, size: 3.8, hp: 520, kind: 'lumber' },
+  quarry: { label: 'Pedreira', icon: '◆', cost: { gold: 60, wood: 45 }, size: 3.8, hp: 540, kind: 'quarry' },
+  market: { label: 'Mercado', icon: '⚖', cost: { gold: 110, wood: 80, stone: 35 }, size: 4.2, hp: 580, kind: 'market' },
+  mine: { label: 'Mina Real', icon: '⛏', cost: { gold: 135, wood: 75, stone: 55 }, size: 4.0, hp: 640, kind: 'mine' },
+  barracks: { label: 'Quartel', icon: '⚔', cost: { gold: 110, wood: 90, stone: 45 }, size: 4.2, hp: 700, kind: 'barracks' },
+  archery: { label: 'Arqueiros', icon: '➶', cost: { gold: 115, wood: 95, stone: 35 }, size: 4.0, hp: 620, kind: 'archery' },
+  stable: { label: 'Estábulo', icon: '♞', cost: { gold: 160, wood: 130, stone: 40 }, size: 4.2, hp: 680, kind: 'stable' },
+  tower: { label: 'Torre', icon: '♖', cost: { gold: 85, wood: 40, stone: 95 }, size: 3.2, hp: 900, kind: 'tower' },
+  wall: { label: 'Muralha', icon: '▰', cost: { gold: 15, wood: 20, stone: 20 }, size: 2.8, hp: 600, kind: 'wall' },
+  gate: { label: 'Portão', icon: '⛩', cost: { gold: 75, wood: 80, stone: 55 }, size: 3.3, hp: 850, kind: 'gate' },
+  forge: { label: 'Ferreiro', icon: '♨', cost: { gold: 145, wood: 70, stone: 85 }, size: 3.8, hp: 620, kind: 'forge' },
+  workshop: { label: 'Cerco', icon: '⚙', cost: { gold: 190, wood: 170, stone: 120 }, size: 4.5, hp: 760, kind: 'workshop' }
+};
+
+const castleUpgradeCosts = {
+  1: { gold: 120, wood: 80, stone: 60 },
+  2: { gold: 260, wood: 160, stone: 140 },
+  3: { gold: 450, wood: 260, stone: 240, crystal: 20 }
+};
+
+const castleTitles = {
+  1: 'Torreão Central',
+  2: 'Castelo Fortificado',
+  3: 'Fortaleza Real',
+  4: 'Cidadela Imperial'
+};
+
+const buildKeys = Object.keys(buildingDefs);
+let buildingRotation = 0;
+let wallRotationManual = false;
+
+function box(parent, w, h, d, material, x = 0, y = h / 2, z = 0, cast = true) {
+  const m = new THREE.Mesh(new THREE.BoxGeometry(w, h, d), material);
+  m.position.set(x, y, z);
+  m.castShadow = cast;
+  m.receiveShadow = true;
+  parent.add(m);
+  return m;
+}
+
+function cone(parent, r, h, material, x, y, z, seg = 4) {
+  const m = new THREE.Mesh(new THREE.ConeGeometry(r, h, seg), material);
+  m.position.set(x, y, z);
+  m.castShadow = true;
+  parent.add(m);
+  return m;
+}
+
+function cylinder(parent, r1, r2, h, material, x, y, z, seg = 8) {
+  const m = new THREE.Mesh(new THREE.CylinderGeometry(r1, r2, h, seg), material);
+  m.position.set(x, y, z);
+  m.castShadow = true;
+  parent.add(m);
+  return m;
+}
+
+function addBanner(parent, x, y, z, enemy = false) {
+  const color = enemy ? mats.bannerRed : mats.bannerBlue;
+  cylinder(parent, 0.055, 0.06, 1.35, mats.darkwood, x, y - 0.52, z, 7);
+  const shape = new THREE.Shape();
+  shape.moveTo(0, 0);
+  shape.lineTo(0.8, 0);
+  shape.lineTo(0.8, 0.52);
+  shape.lineTo(0.4, 0.39);
+  shape.lineTo(0, 0.52);
+  shape.closePath();
+  const cloth = new THREE.Mesh(
+    new THREE.ShapeGeometry(shape),
+    new THREE.MeshStandardMaterial({ color: color.color, side: THREE.DoubleSide, roughness: 0.85 })
+  );
+  cloth.position.set(x + 0.03, y - 0.34, z + 0.025);
+  cloth.castShadow = true;
+  parent.add(cloth);
+  cloth.userData.flag = true;
+  flags.push(cloth);
+  return cloth;
+}
+
+function roofPanels(g, w, h, d, roof) {
+  const panelW = w + 0.65;
+  const panelD = d * 0.58;
+  const tilt = 0.63;
+  const a = box(g, panelW, 0.18, panelD, roof, 0, h + 0.34, -d * 0.22);
+  a.rotation.x = -tilt;
+  const b = box(g, panelW, 0.18, panelD, roof, 0, h + 0.34, d * 0.22);
+  b.rotation.x = tilt;
+  box(g, panelW, 0.2, 0.2, mats.darkwood, 0, h + 0.92, 0);
+}
+
+function makeBuildingModel(type, enemy = false, ghosty = false, level = 1) {
+  const g = new THREE.Group();
+  const stone = ghosty
+    ? new THREE.MeshStandardMaterial({ color: '#f4d579', transparent: true, opacity: 0.52 })
+    : enemy ? mats.stone : mats.lightstone;
+  const roof = ghosty ? stone : enemy ? mats.redroof : mats.roof;
+  const wood = ghosty ? stone : mats.wood;
+  const trim = ghosty ? stone : mats.darkwood;
+  const faction = enemy ? mats.bannerRed : mats.bannerBlue;
+
+  if (type === 'castle') {
+    const baseW = level >= 2 ? 9.2 : 7.2;
+    const baseD = level >= 2 ? 8.5 : 6.8;
+    const keepH = level === 1 ? 3.5 : level === 2 ? 4.2 : 4.7;
+    box(g, baseW, 0.62, baseD, stone, 0, 0.31, 0);
+    box(g, 5.1, keepH, 4.8, stone, 0, 0.62 + keepH / 2, 0);
+
+    // Porta principal e janelas da cidadela central
+    box(g, 1.55, 2.05, 0.18, wood, 0, 1.42, 2.45);
+    box(g, 1.15, 0.2, 0.24, level >= 2 ? mats.gold : trim, 0, 2.52, 2.49);
+    for (const x of [-1.15, 1.15]) {
+      box(g, 0.34, 1.15, 0.14, trim, x, 2.15, 2.47);
+      if (level >= 2) box(g, 0.52, 0.18, 0.18, mats.gold, x, 3.05, 2.5);
+    }
+
+    if (level === 1) {
+      // Nível 1: Torreão central simples, pronto para ser melhorado
+      for (const x of [-2.1, -0.7, 0.7, 2.1]) {
+        box(g, 0.45, 0.42, 0.45, stone, x, keepH + 0.83, 2.15);
+        box(g, 0.45, 0.42, 0.45, stone, x, keepH + 0.83, -2.15);
+      }
+      box(g, 2.4, 1.0, 2.4, ghosty ? stone : enemy ? mats.redroof : mats.blue, 0, keepH + 1.05, 0);
+      cone(g, 1.95, 2.1, roof, 0, keepH + 2.55, 0, 4);
+      if (!ghosty) addBanner(g, 0, keepH + 3.9, 0, enemy);
+    }
+
+    if (level >= 2) {
+      // Nível 2+: 4 torres de canto defensivas e bandeiras
+      for (const [x, z] of [[-3.45, -3.0], [3.45, -3.0], [-3.45, 3.0], [3.45, 3.0]]) {
+        cylinder(g, 0.9, 1.06, 5.0, stone, x, 2.8, z, 10);
+        box(g, 1.9, 0.4, 1.9, trim, x, 5.35, z);
+        for (let k = -1; k <= 1; k++) box(g, 0.36, 0.5, 0.36, stone, x + k * 0.58, 5.8, z);
+        cone(g, 1.24, 1.85, level >= 4 && !ghosty ? mats.gold : roof, x, 6.85, z, 6);
+        box(g, 0.22, 0.7, 0.13, trim, x, 3.2, z + 0.9);
+      }
+      box(g, 2.2, 1.45, 2.2, enemy ? mats.redroof : mats.blue, 0, keepH + 1.25, 0);
+      cone(g, 1.95, 2.45, roof, 0, keepH + 3.15, 0, 4);
+      if (!ghosty) {
+        addBanner(g, 0, keepH + 4.45, -0.15, enemy);
+        addBanner(g, -3.45, 6.4, -3, enemy);
+        addBanner(g, 3.45, 6.4, 3, enemy);
+      }
+    }
+
+    if (level >= 3 && !ghosty) {
+      // Nível 3+: Parapeito frontal, brasão dourado e torreão elevado
+      box(g, 1.1, 0.55, 0.22, mats.gold, 0, 3.35, 2.5);
+      for (const x of [-2.4, -1.6, 1.6, 2.4]) box(g, 0.55, 1.05, 0.42, stone, x, 1.1, 3.9);
+      box(g, 2.6, 0.85, 2.6, mats.gold, 0, keepH + 2.05, 0);
+      addBanner(g, -3.45, 6.4, 3, enemy);
+      addBanner(g, 3.45, 6.4, -3, enemy);
+    }
+
+    if (level >= 4 && !ghosty) {
+      // Nível 4: Cidadela Imperial com farol de cristal no topo
+      cylinder(g, 0.25, 0.35, 1.4, mats.gold, 0, keepH + 4.5, 0, 8);
+      const gem = new THREE.Mesh(new THREE.OctahedronGeometry(0.52, 0), mats.crystal);
+      gem.position.set(0, keepH + 5.55, 0);
+      gem.castShadow = true;
+      g.add(gem);
+      g.userData.beacon = gem;
+    }
+    return g;
+  }
+
+  if (type === 'tower') {
+    box(g, 2.8, 0.42, 2.8, stone, 0, 0.21, 0);
+    cylinder(g, 1.05, 1.25, 4.3, stone, 0, 2.45, 0, 10);
+    box(g, 2.15, 0.4, 2.15, trim, 0, 4.7, 0);
+    for (let x = -1; x <= 1; x++) box(g, 0.42, 0.56, 0.4, stone, x * 0.68, 5.12, 0);
+    cone(g, 1.3, 1.75, roof, 0, 6.2, 0, 6);
+    for (const x of [-0.55, 0.55]) box(g, 0.14, 0.58, 0.1, trim, x, 3.25, 1.04);
+    if (!ghosty) addBanner(g, 0, 6.5, 0, enemy);
+  } else if (type === 'wall') {
+    box(g, 3.0, 2.15, 0.86, stone, 0, 1.08, 0);
+    box(g, 3.08, 0.22, 1.02, trim, 0, 2.25, 0);
+    for (let x = -1; x <= 1; x++) box(g, 0.58, 0.58, 1.02, stone, x * 0.92, 2.65, 0);
+    box(g, 2.7, 0.16, 0.92, trim, 0, 1.92, 0.02);
+    for (let x = -1; x <= 1; x++) box(g, 0.13, 0.45, 0.13, enemy ? mats.redroof : mats.blue, x * 0.72, 1.35, 0.48);
+  } else if (type === 'gate') {
+    box(g, 0.48, 3.5, 0.72, stone, -1.72, 1.75, 0);
+    box(g, 0.48, 3.5, 0.72, stone, 1.72, 1.75, 0);
+    box(g, 4.1, 0.48, 1.0, stone, 0, 3.58, 0);
+    for (let x = -1.65; x <= 1.65; x += 0.55) box(g, 0.2, 0.38, 1.05, stone, x, 3.99, 0);
+    const hinge = new THREE.Group();
+    hinge.position.set(-1.43, 0, 0.12);
+    g.add(hinge);
+    box(hinge, 2.86, 2.6, 0.25, wood, 1.43, 1.32, 0);
+    for (let x = 0.25; x < 2.86; x += 0.48) box(hinge, 0.12, 2.52, 0.34, trim, x, 1.32, 0.02);
+    box(hinge, 2.85, 0.2, 0.38, mats.metal, 1.43, 1.32, 0.03);
+    box(hinge, 2.85, 0.2, 0.38, mats.metal, 1.43, 2.1, 0.03);
+    g.userData.gateDoor = hinge;
+  } else if (type === 'farm') {
+    // Celeiro + plantação dourada
+    box(g, 2.7, 0.28, 2.5, stone, -1.05, 0.14, -0.35);
+    box(g, 2.4, 1.65, 2.2, wood, -1.05, 1.1, -0.35);
+    const rA = box(g, 2.8, 0.16, 1.45, roof, -1.05, 2.15, -0.85);
+    rA.rotation.x = -0.58;
+    const rB = box(g, 2.8, 0.16, 1.45, roof, -1.05, 2.15, 0.15);
+    rB.rotation.x = 0.58;
+    box(g, 0.72, 1.15, 0.16, trim, -1.05, 0.85, 0.78);
+    // Canteiro de trigo
+    const soilMat = ghosty ? stone : mat('#70583a');
+    const cropMat = ghosty ? stone : mats.hay;
+    box(g, 2.6, 0.09, 3.2, soilMat, 1.3, 0.045, 0.15, false);
+    for (let row = 0; row < 4; row++) {
+      const rz = -1.05 + row * 0.75;
+      for (let col = 0; col < 5; col++) {
+        const cx = 0.32 + col * 0.48;
+        const stalk = cylinder(g, 0.04, 0.09, 0.48, cropMat, cx, 0.32, rz, 5);
+        stalk.rotation.z = col % 2 ? -0.14 : 0.14;
+      }
+    }
+    cylinder(g, 0.35, 0.4, 0.55, ghosty ? stone : mats.hay, -1.2, 0.45, 1.35, 8);
+  } else if (type === 'market') {
+    box(g, 4.0, 0.32, 3.4, stone, 0, 0.16, 0);
+    box(g, 3.4, 2.0, 2.5, ghosty ? stone : mats.plaster, 0, 1.32, -0.25);
+    roofPanels(g, 3.4, 2.0, 2.5, ghosty ? stone : mats.blue);
+    box(g, 0.85, 1.3, 0.16, trim, 0, 0.96, 1.02);
+    // Barracas de feira na frente
+    const awning1 = box(g, 1.45, 0.12, 1.0, ghosty ? stone : mats.redroof, -1.05, 1.55, 1.25);
+    awning1.rotation.x = 0.35;
+    const awning2 = box(g, 1.45, 0.12, 1.0, ghosty ? stone : mats.gold, 1.05, 1.55, 1.25);
+    awning2.rotation.x = 0.35;
+    for (const bx of [-1.05, 1.05]) {
+      box(g, 1.15, 0.52, 0.65, wood, bx, 0.58, 1.25);
+      box(g, 0.32, 0.25, 0.32, ghosty ? stone : mats.gold, bx, 0.95, 1.25);
+    }
+    if (!ghosty) addBanner(g, 1.35, 3.2, 0.6, enemy);
+  } else if (type === 'mine') {
+    box(g, 3.8, 0.32, 3.5, stone, 0, 0.16, 0);
+    // Monte de pedra e entrada da mina
+    const mound = new THREE.Mesh(new THREE.DodecahedronGeometry(1.55, 0), ghosty ? stone : mats.darkstone);
+    mound.position.set(0, 1.3, -0.45);
+    mound.scale.set(1.25, 0.95, 0.95);
+    mound.castShadow = true;
+    g.add(mound);
+    box(g, 1.35, 1.45, 0.5, trim, 0, 1.02, 0.65);
+    box(g, 0.92, 1.12, 0.45, ghosty ? stone : mat('#1e221e'), 0, 0.85, 0.72);
+    // Trilhos e pepitas de ouro/cristal
+    const railMat = ghosty ? stone : mats.metal;
+    box(g, 0.12, 0.08, 1.5, railMat, -0.35, 0.36, 1.15);
+    box(g, 0.12, 0.08, 1.5, railMat, 0.35, 0.36, 1.15);
+    box(g, 0.72, 0.48, 0.85, wood, 0, 0.64, 1.2);
+    for (const [ox, oz, m] of [[-1.2, 1.1, mats.gold], [1.25, 0.95, mats.crystal], [1.05, 1.3, mats.gold]]) {
+      const ore = new THREE.Mesh(new THREE.OctahedronGeometry(0.26, 0), ghosty ? stone : m);
+      ore.position.set(ox, 0.52, oz);
+      g.add(ore);
+    }
+  } else if (['barracks', 'archery', 'stable', 'lumber', 'quarry', 'house', 'forge', 'workshop'].includes(type)) {
+    const house = type === 'house';
+    const w = house ? 3.0 : type === 'workshop' ? 4.2 : type === 'stable' ? 4.4 : 3.65;
+    const d = house ? 2.75 : type === 'stable' ? 3.05 : type === 'workshop' ? 3.65 : 3.25;
+    const h = house ? 1.95 : type === 'stable' ? 1.8 : type === 'workshop' ? 2.65 : 2.2;
+    const wallMat = house ? (ghosty ? stone : mats.plaster) : wood;
+
+    box(g, w + 0.36, 0.34, d + 0.36, stone, 0, 0.17, 0);
+    box(g, w, h, d, wallMat, 0, 0.34 + h / 2, 0);
+    roofPanels(g, w, h, d, type === 'archery' ? (ghosty ? stone : enemy ? mats.redroof : mats.blue) : roof);
+
+    for (const x of [-w / 2 + 0.16, w / 2 - 0.16]) {
+      box(g, 0.16, h + 0.05, 0.16, trim, x, 0.35 + h / 2, d / 2 + 0.06);
+      box(g, 0.16, h + 0.05, 0.16, trim, x, 0.35 + h / 2, -d / 2 - 0.06);
+    }
+    box(g, w + 0.18, 0.15, 0.16, trim, 0, 0.55, d / 2 + 0.06);
+
+    if (house) {
+      box(g, 0.65, 1.24, 0.17, trim, 0, 0.98, d / 2 + 0.1);
+      box(g, 0.09, 0.09, 0.1, mats.gold, 0.22, 0.94, d / 2 + 0.19);
+      for (const x of [-0.92, 0.92]) {
+        box(g, 0.48, 0.56, 0.12, mats.glass, x, 1.38, d / 2 + 0.1);
+        box(g, 0.57, 0.1, 0.1, trim, x, 1.38, d / 2 + 0.17);
+        box(g, 0.1, 0.66, 0.1, trim, x, 1.38, d / 2 + 0.17);
+      }
+      box(g, 0.64, 0.11, 0.17, trim, 0, 1.62, d / 2 + 0.07);
+    } else {
+      for (const x of [-1.12, 1.12]) {
+        box(g, 0.55, 0.66, 0.13, mats.glass, x, 1.55, d / 2 + 0.08);
+        box(g, 0.65, 0.12, 0.15, trim, x, 1.55, d / 2 + 0.14);
+        box(g, 0.11, 0.74, 0.14, trim, x, 1.55, d / 2 + 0.15);
+      }
+      box(g, 0.85, 1.42, 0.19, trim, 0, 1.05, d / 2 + 0.11);
+      box(g, 0.15, 1.05, 0.2, mats.gold, 0.24, 1.05, d / 2 + 0.22);
+    }
+
+    if (type === 'barracks') {
+      box(g, 1.05, 0.7, 0.18, faction, 0, 2.65, d / 2 + 0.1);
+      if (!ghosty) addBanner(g, 0, 3.45, d / 2 + 0.16, enemy);
+      box(g, 0.14, 0.24, 0.08, mats.gold, 0, 2.65, d / 2 + 0.21);
+    }
+    if (type === 'archery') {
+      for (let x = -1.15; x <= 1.15; x += 0.58) {
+        box(g, 0.08, 0.48, 0.08, mats.gold, x, 1.95, d / 2 + 0.1);
+        box(g, 0.48, 0.08, 0.08, mats.gold, x, 1.95, d / 2 + 0.1);
+      }
+      const target = new THREE.Mesh(new THREE.CircleGeometry(0.42, 16), mat('#e8d7ab'));
+      target.position.set(-1.2, 1.1, d / 2 + 0.15);
+      g.add(target);
+      cylinder(g, 0.035, 0.035, 1.25, trim, 1.25, 0.8, -0.3, 6);
+    }
+    if (type === 'stable') {
+      for (const x of [-1.15, 0, 1.15]) {
+        box(g, 0.9, 1.35, 0.16, trim, x, 1.0, d / 2 + 0.1);
+        box(g, 0.78, 0.78, 0.13, wood, x, 1.0, d / 2 + 0.2);
+        box(g, 0.82, 0.12, 0.18, mats.gold, x, 1.82, d / 2 + 0.2);
+      }
+      for (let i = 0; i < 2; i++) {
+        cylinder(g, 0.3, 0.32, 0.42, mats.hay, -1.35 + i * 0.5, 0.45, -0.48, 8);
+        const horse = new THREE.Group();
+        const coat = mat(i ? '#8a6348' : '#6c5848');
+        box(horse, 0.95, 0.46, 0.42, coat, 0, 0.75, 0);
+        const head = new THREE.Mesh(new THREE.SphereGeometry(0.23, 7, 6), coat);
+        head.position.set(0.48, 1.03, 0.04);
+        horse.add(head);
+        for (const lx of [-0.32, 0.32]) for (const lz of [-0.14, 0.14]) cylinder(horse, 0.065, 0.075, 0.58, mats.darkwood, lx, 0.34, lz, 6);
+        horse.position.set(i ? 1.05 : -1.15, 0.15, -0.7);
+        g.add(horse);
+      }
+    }
+    if (type === 'lumber') {
+      for (let i = 0; i < 4; i++) cylinder(g, 0.2, 0.2, 1.7, mats.wood, -1.35 + i * 0.25, 0.35, -0.5 + i * 0.22, 8);
+      box(g, 1.1, 0.18, 0.2, mats.metal, 0.85, 1.02, 0.4);
+      cylinder(g, 0.07, 0.07, 0.9, trim, 0.85, 1.12, 0.4, 7);
+    }
+    if (type === 'quarry') {
+      for (let i = 0; i < 5; i++) {
+        const rock = new THREE.Mesh(new THREE.DodecahedronGeometry(0.32 + (i % 2) * 0.12, 0), i % 2 ? stone : mats.darkstone);
+        rock.position.set(-1.15 + (i % 3) * 0.38, 0.48 + Math.floor(i / 3) * 0.2, -0.35 + (i % 2) * 0.34);
+        rock.castShadow = true;
+        g.add(rock);
+      }
+      box(g, 0.22, 0.8, 0.22, trim, 0.9, 0.72, 0.3);
+      box(g, 0.72, 0.16, 0.2, mats.metal, 0.9, 1.2, 0.3);
+    }
+    if (type === 'forge') {
+      box(g, 0.72, 0.92, 0.72, mats.darkstone, 1.03, 0.8, -0.45);
+      cylinder(g, 0.42, 0.49, 0.35, stone, 1.03, 1.43, -0.45, 8);
+      const smoke = new THREE.Mesh(
+        new THREE.SphereGeometry(0.22, 7, 5),
+        new THREE.MeshBasicMaterial({ color: '#bac1b5', transparent: true, opacity: 0.23 })
+      );
+      smoke.position.set(1.03, 1.83, -0.45);
+      g.add(smoke);
+      g.userData.smoke = smoke;
+    }
+    if (type === 'workshop') {
+      box(g, 1.35, 1.6, 1.5, wood, -1.0, 1.0, -0.6);
+      box(g, 1.1, 1.9, 1.15, mats.darkstone, 1.1, 1.15, -0.8);
+      cylinder(g, 0.43, 0.5, 0.38, stone, 1.1, 2.3, -0.8, 8);
+      const arm = box(g, 3.0, 0.16, 0.18, trim, 0, 3.25, -0.2);
+      arm.rotation.z = -0.12;
+      cylinder(g, 0.08, 0.08, 1.15, mats.metal, -0.7, 2.7, -0.2, 7);
+      const gear = new THREE.Mesh(new THREE.TorusGeometry(0.58, 0.12, 7, 12), mats.metal);
+      gear.position.set(1.35, 0.7, 0.82);
+      gear.rotation.y = Math.PI / 2;
+      g.add(gear);
+      for (let i = 0; i < 5; i++) box(g, 0.14, 0.16, 0.9, wood, -1.15 + i * 0.38, 0.48, 0.95);
+    }
+  }
+
+  if (level >= 2 && !ghosty) {
+    const upgradedStone = enemy ? mats.stone : mats.lightstone;
+    box(g, 2.8, 0.24, 2.8, upgradedStone, 0, 0.32, 0);
+    addBanner(g, -1.15, 3.35, -0.95, enemy);
+    if (type !== 'wall' && type !== 'gate') {
+      for (const x of [-1, 1]) for (const z of [-1, 1]) box(g, 0.2, 0.35, 0.2, mats.gold, x * 1.85, 1.35, z * 1.55);
+    }
+  }
+  if (level >= 3 && !ghosty) {
+    for (const [x, z] of [[-1.55, -1.35], [1.55, -1.35], [-1.55, 1.35], [1.55, 1.35]]) {
+      cylinder(g, 0.36, 0.43, 1.7, stone, x, 1.05, z, 8);
+      box(g, 0.78, 0.18, 0.78, trim, x, 1.98, z);
+      for (let k = -1; k <= 1; k++) box(g, 0.2, 0.24, 0.2, stone, x + k * 0.25, 2.19, z);
+      cone(g, 0.5, 0.72, roof, x, 2.62, z, 5);
+    }
+    box(g, 3.9, 0.25, 0.22, mats.gold, 0, 3.15, 0);
+  }
+  return g;
+}
+
+function addEntity({ type, x = 0, z = 0, enemy = false, health, level = 1, rotation = 0 }) {
+  const def = buildingDefs[type] || {};
+  const mesh = makeBuildingModel(type, enemy, false, level);
+  mesh.position.set(x, 0, z);
+  mesh.rotation.y = rotation;
+  if (type === 'castle') mesh.scale.setScalar(1.2);
+  mesh.traverse(o => {
+    if (o.isMesh) {
+      o.castShadow = true;
+      o.receiveShadow = true;
+    }
+  });
+  scene.add(mesh);
+
+  const e = {
+    kind: 'building',
+    type,
+    x,
+    z,
+    enemy,
+    mesh,
+    hp: health || def.hp || 500,
+    maxHp: health || def.hp || 500,
+    level,
+    rotation,
+    range: type === 'tower' ? 9 : 0,
+    attackCooldown: Math.random(),
+    rate: type === 'tower' ? 2.2 : 0,
+    size: def.size || 3,
+    dead: false,
+    isOpen: false
+  };
+  const marker = new THREE.Mesh(
+    new THREE.RingGeometry(0.72, 0.79, 36),
+    new THREE.MeshBasicMaterial({ color: '#f1cf69', transparent: true, opacity: 0.9, side: THREE.DoubleSide })
+  );
+  marker.rotation.x = -Math.PI / 2;
+  marker.position.y = 0.055;
+  marker.scale.set(Math.max(1.2, (def.size || 3) * 0.62), Math.max(1.2, (def.size || 3) * 0.62), 1);
+  marker.visible = false;
+  mesh.add(marker);
+  e.marker = marker;
+  e.gateDoor = mesh.userData.gateDoor || null;
+  mesh.userData.entity = e;
+  entities.push(e);
+  return e;
+}
+
+function makeUnitModel(kind, enemy = false) {
+  const g = new THREE.Group();
+  if (kind === 'catapult') {
+    const wood = enemy ? mats.darkwood : mats.wood;
+    box(g, 2.1, 0.42, 1.45, wood, 0, 0.77, 0);
+    for (const x of [-0.9, 0.9]) {
+      const wheel = cylinder(g, 0.53, 0.53, 0.2, wood, x, 0.54, 0, 12);
+      wheel.rotation.z = Math.PI / 2;
+      const hub = cylinder(g, 0.16, 0.16, 0.24, mats.gold, x, 0.54, 0, 8);
+      hub.rotation.z = Math.PI / 2;
+      for (let i = 0; i < 6; i++) {
+        const spoke = box(g, 0.09, 0.78, 0.09, mats.gold, x, 0.54, 0);
+        spoke.rotation.x = (i * Math.PI) / 3;
+      }
+    }
+    box(g, 0.18, 1.8, 0.2, wood, -0.2, 1.65, -0.35);
+    const armPivot = new THREE.Group();
+    armPivot.position.set(-0.2, 1.2, -0.35);
+    g.add(armPivot);
+    const arm = box(armPivot, 0.18, 2.3, 0.18, wood, 0.42, 1.0, 0);
+    arm.rotation.z = -0.58;
+    box(g, 0.65, 0.5, 0.55, mats.stone, 0.9, 3.0, -0.35);
+    box(g, 1.7, 0.16, 0.18, mats.metal, 0, 1.05, -0.9);
+    cylinder(g, 0.14, 0.14, 1.25, wood, 0, 1.2, 0.48, 8);
+    const bucket = new THREE.Mesh(new THREE.SphereGeometry(0.34, 7, 6), mats.darkstone);
+    bucket.position.set(0.92, 3.14, -0.35);
+    g.add(bucket);
+    g.userData.siegeArm = armPivot;
+    g.scale.setScalar(1.18);
+    return g;
+  }
+
+  const cloth = mat(enemy ? '#8c352f' : kind === 'archer' ? '#536f45' : kind === 'knight' ? '#717d80' : '#426d73');
+  const skin = mat(enemy ? '#d29b75' : '#d7b38b');
+  const metal = enemy ? mat('#c69b78') : mats.metal;
+
+  const body = cylinder(g, 0.29, 0.36, 0.82, cloth, 0, 0.94, 0, 8);
+  box(g, 0.59, 0.13, 0.42, enemy ? mats.darkwood : mats.gold, 0, 0.72, 0);
+  const head = new THREE.Mesh(new THREE.SphereGeometry(0.23, 9, 7), skin);
+  head.position.set(0, 1.55, 0);
+  head.castShadow = true;
+  g.add(head);
+  cylinder(g, 0.27, 0.25, 0.16, enemy ? mats.redroof : mats.gold, 0, 1.73, 0, 8);
+  const visor = box(g, 0.32, 0.12, 0.28, metal, 0, 1.54, 0.15);
+
+  const limb = (x, y, material, w = 0.16, h = 0.55) => {
+    const pivot = new THREE.Group();
+    pivot.position.set(x, y, 0);
+    g.add(pivot);
+    box(pivot, w, h, w, material, 0, -h * 0.43, 0);
+    return pivot;
+  };
+  const leftArm = limb(-0.36, 1.28, cloth, 0.18, 0.55);
+  const rightArm = limb(0.36, 1.28, cloth, 0.18, 0.55);
+  const leftLeg = limb(-0.17, 0.55, metal, 0.2, 0.55);
+  const rightLeg = limb(0.17, 0.55, metal, 0.2, 0.55);
+
+  if (kind === 'archer') {
+    const bow = new THREE.Mesh(new THREE.TorusGeometry(0.32, 0.045, 6, 10, Math.PI), mats.wood);
+    bow.position.set(0.46, 0.96, 0.04);
+    bow.rotation.z = Math.PI / 2;
+    g.add(bow);
+    box(rightArm, 0.06, 0.72, 0.08, mats.wood, 0, -0.38, 0.08);
+  } else if (kind === 'knight') {
+    const horse = new THREE.Group();
+    cylinder(horse, 0.38, 0.42, 0.65, mat('#78644e'), -0.38, 0.53, 0, 8);
+    const headHorse = new THREE.Mesh(new THREE.SphereGeometry(0.25, 8, 6), mat('#7a6855'));
+    headHorse.position.set(-0.75, 0.95, 0);
+    horse.add(headHorse);
+    cylinder(horse, 0.12, 0.12, 0.55, mat('#5f5144'), -0.4, 0.16, 0.18, 6);
+    g.add(horse);
+  } else {
+    box(rightArm, 0.09, 0.72, 0.1, metal, 0, -0.38, 0.1);
+    box(rightArm, 0.13, 0.55, 0.12, mats.darkwood, 0, -0.45, 0.18);
+    box(leftArm, 0.49, 0.5, 0.18, enemy ? mats.redroof : mats.blue, 0, -0.4, 0.1);
+  }
+
+  g.scale.setScalar(1.28);
+  g.userData.limbs = { leftArm, rightArm, leftLeg, rightLeg, body, head, visor };
+  return g;
+}
+
+function addUnit(kind, x, z, enemy = false) {
+  const d = unitDefs[kind] || unitDefs.swords;
+  const g = makeUnitModel(kind, enemy);
+  g.position.set(x, 0, z);
+  scene.add(g);
+  const e = {
+    kind: 'unit',
+    type: kind,
+    className: d.label,
+    enemy,
+    mesh: g,
+    x,
+    z,
+    hp: d.hp,
+    maxHp: d.hp,
+    damage: d.damage,
+    range: d.range,
+    speed: d.speed,
+    armor: d.armor,
+    attackCooldown: Math.random() * 0.8,
+    command: null,
+    dead: false,
+    phase: Math.random() * 6,
+    patrolIndex: 0,
+    patrol: null,
+    guard: false
+  };
+  const marker = new THREE.Mesh(
+    new THREE.RingGeometry(0.48, 0.56, 28),
+    new THREE.MeshBasicMaterial({ color: enemy ? '#e97957' : '#f1cf69', transparent: true, opacity: 0.95, side: THREE.DoubleSide })
+  );
+  marker.rotation.x = -Math.PI / 2;
+  marker.position.y = 0.055;
+  marker.visible = false;
+  g.add(marker);
+  e.marker = marker;
+  g.userData.entity = e;
+  entities.push(e);
+  return e;
+}
+
+function addTowerGuard(kind, x, z, enemy = false) {
+  const unit = addUnit(kind, x, z, enemy);
+  unit.guard = true;
+  unit.mesh.position.y = 5.35;
+  return unit;
+}
+
+function makeWorker(x, z, route) {
+  const g = new THREE.Group();
+  const coat = mat('#a07047');
+  const skin = mat('#d5aa81');
+  const apron = mat('#536d53');
+  cylinder(g, 0.22, 0.29, 0.68, coat, 0, 0.62, 0, 7);
+  box(g, 0.34, 0.36, 0.08, apron, 0, 0.58, 0.2);
+  const head = new THREE.Mesh(new THREE.SphereGeometry(0.17, 8, 6), skin);
+  head.position.set(0, 1.12, 0);
+  g.add(head);
+  cone(g, 0.25, 0.22, mats.wood, 0, 1.31, 0, 6);
+
+  const left = new THREE.Group();
+  const right = new THREE.Group();
+  left.position.set(-0.27, 0.86, 0);
+  right.position.set(0.27, 0.86, 0);
+  g.add(left, right);
+  box(left, 0.12, 0.48, 0.12, coat, 0, -0.2, 0);
+  box(right, 0.12, 0.48, 0.12, coat, 0, -0.2, 0);
+
+  const leg1 = new THREE.Group();
+  const leg2 = new THREE.Group();
+  leg1.position.set(-0.12, 0.34, 0);
+  leg2.position.set(0.12, 0.34, 0);
+  g.add(leg1, leg2);
+  box(leg1, 0.13, 0.42, 0.13, mats.darkwood, 0, -0.18, 0);
+  box(leg2, 0.13, 0.42, 0.13, mats.darkwood, 0, -0.18, 0);
+
+  g.position.set(x, 0, z);
+  g.scale.setScalar(0.9);
+  scene.add(g);
+  ambientActors.push({ mesh: g, route, index: 1, phase: Math.random() * 5, speed: 0.68, limbs: [left, right, leg1, leg2] });
+}
+
+function makeCart(x, z) {
+  const g = new THREE.Group();
+  box(g, 1.9, 0.55, 1.25, mats.wood, 0, 0.8, 0);
+  for (const side of [-1, 1]) {
+    const wheel = cylinder(g, 0.48, 0.48, 0.17, mats.darkwood, side * 0.86, 0.5, 0, 12);
+    wheel.rotation.z = Math.PI / 2;
+    const hub = cylinder(g, 0.15, 0.15, 0.2, mats.gold, side * 0.86, 0.5, 0, 8);
+    hub.rotation.z = Math.PI / 2;
+    for (let i = 0; i < 6; i++) {
+      const spoke = box(g, 0.08, 0.7, 0.08, mats.wood, side * 0.86, 0.5, 0);
+      spoke.rotation.z = (i * Math.PI) / 3;
+    }
+  }
+  for (let i = 0; i < 3; i++) box(g, 0.12, 0.45, 0.9, mats.hay, -0.4 + i * 0.4, 1.28, 0);
+  box(g, 0.55, 0.45, 0.55, mats.gold, 0.15, 1.25, 0);
+  const shaft = box(g, 0.12, 0.12, 1.7, mats.wood, 0, 0.52, 1.35);
+  shaft.rotation.x = -0.08;
+  const horse = mat('#806448');
+  box(g, 1.0, 0.5, 0.5, horse, 0, 0.77, 2.15);
+  const head = new THREE.Mesh(new THREE.SphereGeometry(0.24, 8, 6), horse);
+  head.position.set(0.5, 1.04, 2.48);
+  g.add(head);
+  for (const lx of [-0.3, 0.35]) for (const lz of [1.95, 2.3]) cylinder(g, 0.07, 0.07, 0.55, mats.darkwood, lx, 0.32, lz, 6);
+  box(g, 0.09, 0.7, 0.1, mats.darkwood, 0.65, 0.82, 2.25);
+
+  g.position.set(x, 0, z);
+  scene.add(g);
+  const cartActor = { mesh: g, cart: true, x, z, phase: 0, paidToll: false, clickedPass: false };
+  g.traverse(o => { if (o.isMesh) o.userData.cartActor = cartActor; });
+  ambientActors.push(cartActor);
+}
+
+function registerGatherNode(mesh, kind, x, z, baseScale = 1) {
+  const node = { mesh, kind, x, z, baseScale, cooldown: 0 };
+  mesh.traverse(o => { if (o.isMesh) o.userData.gatherNode = node; });
+  gatherNodes.push(node);
+  return node;
+}
+
+function makeTree(x, z, s = 1, interactive = false) {
+  const g = new THREE.Group();
+  cylinder(g, 0.2 * s, 0.27 * s, 1.2 * s, mats.wood, 0, 0.6 * s, 0, 7);
+  for (let i = 0; i < 3; i++) {
+    const crown = new THREE.Mesh(new THREE.ConeGeometry((1.15 - i * 0.14) * s, 1.9 * s, 7), i % 2 ? mats.leaf : mats.leaf2);
+    crown.position.set(0, (1.4 + i * 0.7) * s, 0);
+    crown.castShadow = true;
+    crown.receiveShadow = true;
+    g.add(crown);
+  }
+  g.position.set(x, 0, z);
+  scene.add(g);
+  if (interactive) registerGatherNode(g, 'tree', x, z, 1);
+  return g;
+}
+
+function makeRock(x, z, s = 1, interactive = false) {
+  const rock = new THREE.Mesh(new THREE.DodecahedronGeometry(s, 0), mat('#898c7a'));
+  rock.position.set(x, s * 0.48, z);
+  rock.rotation.set(0.2, 0.6, 0.15);
+  rock.scale.set(1, 0.65, 1.1);
+  rock.castShadow = true;
+  scene.add(rock);
+  if (interactive) registerGatherNode(rock, 'rock', x, z, 1);
+  return rock;
+}
+
+function makeGoldVein(x, z) {
+  const g = new THREE.Group();
+  const base = new THREE.Mesh(new THREE.DodecahedronGeometry(0.65, 0), mats.darkstone);
+  base.position.set(0, 0.34, 0);
+  base.scale.set(1.2, 0.72, 1.1);
+  base.castShadow = true;
+  g.add(base);
+  for (const [ox, oy, oz] of [[-0.25, 0.58, 0.1], [0.22, 0.62, -0.08], [0, 0.72, 0.2]]) {
+    const nugget = new THREE.Mesh(new THREE.OctahedronGeometry(0.24, 0), mats.gold);
+    nugget.position.set(ox, oy, oz);
+    nugget.castShadow = true;
+    g.add(nugget);
+  }
+  g.position.set(x, 0, z);
+  scene.add(g);
+  registerGatherNode(g, 'gold', x, z, 1);
+  return g;
+}
+
+function makeBush(x, z, s = 1) {
+  const g = new THREE.Group();
+  for (let i = 0; i < 4; i++) {
+    const leaf = new THREE.Mesh(new THREE.DodecahedronGeometry(0.35 * s, 0), i % 2 ? mats.leaf : mats.leaf2);
+    leaf.position.set(((i % 2) - 0.5) * 0.46 * s, 0.28 * s + (i % 3) * 0.08 * s, (Math.floor(i / 2) - 0.5) * 0.42 * s);
+    leaf.scale.set(1, 0.8, 1);
+    leaf.castShadow = true;
+    g.add(leaf);
+  }
+  g.position.set(x, 0, z);
+  scene.add(g);
+}
+
+let seed = 319;
+function rand() {
+  seed = (seed * 1664525 + 1013904223) >>> 0;
+  return seed / 4294967296;
+}
+
+// Árvores, rochas e veias de ouro coletáveis próximas ao território inicial
+const starterResources = [
+  [-9, -7, 'tree'], [-11, 2, 'tree'], [-8, 9, 'tree'], [9, -8, 'tree'],
+  [10, 7, 'tree'], [-14, -3, 'tree'], [12, -2, 'tree'], [-6, -11, 'tree'],
+  [-10, -2, 'rock'], [9, 2, 'rock'], [-4, 11, 'rock'], [7, -11, 'rock'],
+  [-13, 8, 'rock'], [12, 10, 'rock']
+];
+for (const [x, z, kind] of starterResources) {
+  if (kind === 'tree') makeTree(x, z, 0.85 + rand() * 0.35, true);
+  else makeRock(x, z, 0.65 + rand() * 0.25, true);
+}
+
+const goldVeins = [
+  [-11, -11], [11, -10], [-14, 5], [11, 4], [-7, 12], [6, 12], [-17, -9], [2, -13]
+];
+for (const [x, z] of goldVeins) makeGoldVein(x, z);
+
+for (let i = 0; i < 165; i++) {
+  const x = (rand() - 0.5) * 96;
+  const z = (rand() - 0.5) * 96;
+  if (Math.hypot(x, z) < 16 || Math.hypot(x - 29, z + 1) < 13) continue;
+  const chance = rand();
+  const inPlayerZone = x < 16 && Math.abs(z) < 22;
+  if (chance < 0.57) makeTree(x, z, 0.72 + rand() * 0.78, inPlayerZone);
+  else if (chance < 0.84) makeBush(x, z, 0.65 + rand() * 0.8);
+  else makeRock(x, z, 0.55 + rand() * 0.85, inPlayerZone);
+}
+for (let i = 0; i < 24; i++) {
+  const x = -40 + i * 3.3;
+  const z = 17 + Math.sin(i * 0.65) * 2.2;
+  makeRock(x, z, 0.42 + rand() * 0.35, x < 14);
+  if (i % 2 === 0) makeBush(x + 1, z + 2, 0.6);
+}
+
+// A Fortaleza Rubra no leste continua sendo o objetivo final de conquista.
+const enemyKeep = addEntity({ type: 'castle', x: 29, z: -1, enemy: true, health: 2200, level: 3 });
+addEntity({ type: 'barracks', x: 24, z: -10, enemy: true });
+for (const x of [18, 40]) for (const z of [-9, -6, -3, 0, 3, 6, 9]) addEntity({ type: 'wall', x, z, enemy: true, rotation: Math.PI / 2 });
+for (const x of [21.5, 24.5, 27.5, 30.5, 33.5, 36.5]) {
+  addEntity({ type: 'wall', x, z: -12, enemy: true });
+  addEntity({ type: 'wall', x, z: 10, enemy: true });
+}
+addEntity({ type: 'gate', x: 29, z: 10, enemy: true });
+for (const [x, z] of [[18, -12], [40, -12], [18, 10], [40, 10]]) addEntity({ type: 'tower', x, z, enemy: true });
+for (const [x, z] of [[18, -12], [40, -12], [18, 10], [40, 10]]) addTowerGuard('archer', x, z, true);
+for (const x of [27.5, 30.5]) {
+  const guard = addUnit('swords', x, 8.5, true);
+  guard.guard = true;
+}
+const enemyPatrols = [[22, -9], [27, -10], [34, -9], [38, -2], [35, 7], [29, 8], [22, 5]];
+for (let i = 0; i < enemyPatrols.length; i++) {
+  const [x, z] = enemyPatrols[i];
+  const u = addUnit(i === 4 ? 'archer' : 'swords', x, z, true);
+  u.patrol = [[x, z], [x + 1.2, z + 1], [x + 1, z + 2], [x - 1, z + 1]];
+  u.patrolIndex = i % 2 ? 2 : 0;
+}
+
+// Caravana mercante na estrada norte (gera pedágio quando o reino existir)
+makeCart(-24, -15);
+
+function setCamera() {
+  const pos = new THREE.Vector3(
+    cameraFocus.x + Math.sin(cameraYaw) * cameraRadius,
+    cameraRadius * 0.78,
+    cameraFocus.z + Math.cos(cameraYaw) * cameraRadius
+  );
+  camera.position.copy(pos);
+  camera.lookAt(cameraFocus.x, 0, cameraFocus.z);
+  const aspect = innerWidth / innerHeight;
+  const h = (21 * cameraRadius) / 39;
+  camera.left = -h * aspect;
+  camera.right = h * aspect;
+  camera.top = h;
+  camera.bottom = -h;
+  camera.updateProjectionMatrix();
+}
+setCamera();
+
+function spawnFloatingGain(worldPos, text) {
+  const v = worldPos.clone();
+  v.y += 1.6;
+  v.project(camera);
+  if (v.z > 1) return;
+  const rect = renderer.domElement.getBoundingClientRect();
+  const x = (v.x * 0.5 + 0.5) * rect.width;
+  const y = (-v.y * 0.5 + 0.5) * rect.height;
+  const el = document.createElement('div');
+  el.className = 'floating-gain';
+  el.textContent = text;
+  el.style.left = `${x}px`;
+  el.style.top = `${y}px`;
+  floatingLayer.appendChild(el);
+  setTimeout(() => el.remove(), 1350);
+}
+
+function costText(cost) {
+  const entries = Object.entries(cost || {});
+  if (!entries.length) return 'Grátis';
+  return entries.map(([k, v]) => ({ gold: '✦', wood: '▰', stone: '◆', crystal: '✧' }[k] + v)).join(' ');
+}
+
+function getCastleMultiplier() {
+  if (!keep || keep.dead) return 1;
+  return 1 + (keep.level - 1) * 0.15;
+}
+
+function getHouseCount() {
+  return entities.filter(e => !e.dead && !e.enemy && e.type === 'house').length;
+}
+
+function getMarketCount() {
+  return entities.filter(e => !e.dead && !e.enemy && e.type === 'market').length;
+}
+
+function getForgeBonus() {
+  return entities
+    .filter(e => !e.dead && !e.enemy && e.type === 'forge')
+    .reduce((acc, f) => acc + f.level, 0);
+}
+
+function getTaxAmount() {
+  if (!keep || keep.dead) return 0;
+  return 25 + keep.level * 15 + getHouseCount() * 10;
+}
+
+function getGoldPerCycle() {
+  let total = 0;
+  const mult = getCastleMultiplier();
+  for (const e of entities) {
+    if (e.dead || e.enemy || e.kind !== 'building') continue;
+    if (e.type === 'castle') total += [0, 8, 18, 32, 50][e.level] || 50;
+    if (e.type === 'house') total += Math.round(12 * e.level * mult);
+    if (e.type === 'farm') total += Math.round(18 * e.level * mult);
+    if (e.type === 'market') total += Math.round(30 * e.level * mult);
+    if (e.type === 'mine') total += Math.round(24 * e.level * mult);
+  }
+  return total;
+}
+
+const buildList = document.querySelector('#buildList');
+for (const key of buildKeys) {
+  const d = buildingDefs[key];
+  const b = document.createElement('button');
+  b.className = 'build-item';
+  b.dataset.build = key;
+  b.innerHTML = `<span class="build-icon">${d.icon}</span><span class="build-name">${d.label}</span><span class="build-cost">${costText(d.cost)}</span>`;
+  b.title = `${d.label} · ${costText(d.cost)}`;
+  buildList.appendChild(b);
+}
+
+function setBuildMode(key) {
+  if (key === 'castle' && keep && !keep.dead) {
+    showToast('Seu Castelo central já foi construído! Selecione-o para melhorar.');
+    return;
+  }
+  if (key !== 'castle' && (!keep || keep.dead)) {
+    showToast('Construa primeiro o Castelo (parte central do reino).');
+    return;
+  }
+  cancelBuild();
+  buildMode = key;
+  buildingRotation = 0;
+  wallRotationManual = false;
+  const d = buildingDefs[key];
+  ghost = makeBuildingModel(key, false, true, 1);
+  const ghostMat = new THREE.MeshStandardMaterial({ color: '#e6d17c', transparent: true, opacity: 0.52 });
+  ghost.traverse(o => { if (o.isMesh) o.material = ghostMat; });
+  if (key === 'castle') ghost.scale.setScalar(1.2);
+  ghost.rotation.y = buildingRotation;
+  scene.add(ghost);
+  document.querySelector('#placementHint').classList.add('active');
+  document.querySelector('#placementHint').innerHTML =
+    key === 'wall'
+      ? 'ENCAIXE A MURALHA <span>Q / E para girar · ESC cancelar</span>'
+      : `POSICIONE: ${d.label.toUpperCase()} <span>Q / E para girar · ESC cancelar</span>`;
+  showToast(key === 'wall' ? 'Muralhas se encaixam pelas extremidades.' : `Clique no terreno para construir ${d.label.toLowerCase()}.`);
+}
+
+function cancelBuild() {
+  if (ghost) {
+    scene.remove(ghost);
+    ghost = null;
+  }
+  buildMode = null;
+  document.querySelector('#placementHint').classList.remove('active');
+}
+
+function canAfford(cost) {
+  return Object.entries(cost || {}).every(([k, v]) => (stock[k] || 0) >= v);
+}
+
+function spend(cost) {
+  for (const [k, v] of Object.entries(cost || {})) stock[k] -= v;
+  updateResources();
+}
+
+function updateResources() {
+  for (const k of Object.keys(stock)) {
+    document.querySelector('#' + k).textContent = Math.floor(stock[k]).toLocaleString('pt-BR');
+  }
+  const incomeEl = document.querySelector('#incomePill span');
+  if (incomeEl) incomeEl.textContent = `+${getGoldPerCycle()} ✦/ciclo`;
+
+  const hasKeep = !!(keep && !keep.dead);
+  document.querySelectorAll('.build-item').forEach(b => {
+    const type = b.dataset.build;
+    const d = buildingDefs[type];
+    const alreadyBuiltCastle = type === 'castle' && hasKeep;
+    const lockedByCastle = type !== 'castle' && !hasKeep;
+    b.classList.toggle('locked', lockedByCastle || alreadyBuiltCastle);
+    b.classList.toggle('disabled', !canAfford(d.cost) || lockedByCastle || alreadyBuiltCastle);
+    const costSpan = b.querySelector('.build-cost');
+    if (costSpan) {
+      if (alreadyBuiltCastle) costSpan.textContent = 'Central ✓';
+      else costSpan.textContent = costText(d.cost);
+    }
+  });
+  refreshMissionUI();
+}
+
+function showToast(s) {
+  const t = document.querySelector('#toast');
+  t.textContent = s;
+  t.classList.add('show');
+  toastClock = 2.8;
+}
+
+const raycaster = new THREE.Raycaster();
+const pointer = new THREE.Vector2();
+
+function setRayFromEvent(event) {
+  const r = renderer.domElement.getBoundingClientRect();
+  pointer.set(((event.clientX - r.left) / r.width) * 2 - 1, -((event.clientY - r.top) / r.height) * 2 + 1);
+  raycaster.setFromCamera(pointer, camera);
+}
+
+function groundPoint(event) {
+  setRayFromEvent(event);
+  const hits = raycaster.intersectObject(floor);
+  return hits.length ? hits[0].point : null;
+}
+
+function getEntity(event) {
+  setRayFromEvent(event);
+  const hits = raycaster.intersectObjects(entities.filter(e => !e.dead).map(e => e.mesh), true);
+  for (const h of hits) {
+    let o = h.object;
+    while (o && !o.userData.entity) o = o.parent;
+    if (o?.userData.entity) return o.userData.entity;
+  }
+  return null;
+}
+
+function getGatherOrCart(event) {
+  setRayFromEvent(event);
+  const activeCarts = ambientActors.filter(a => a.cart).map(a => a.mesh);
+  const cartHits = raycaster.intersectObjects(activeCarts, true);
+  if (cartHits.length && cartHits[0].object.userData.cartActor) {
+    return { kind: 'cart', actor: cartHits[0].object.userData.cartActor };
+  }
+  const activeNodes = gatherNodes.filter(n => n.cooldown <= 0).map(n => n.mesh);
+  const nodeHits = raycaster.intersectObjects(activeNodes, true);
+  if (nodeHits.length) {
+    let o = nodeHits[0].object;
+    while (o && !o.userData.gatherNode) o = o.parent;
+    if (o?.userData.gatherNode) return { kind: 'node', node: o.userData.gatherNode };
+  }
+  return null;
+}
+
+function harvestNode(node) {
+  if (node.cooldown > 0) return;
+  node.cooldown = 42;
+  node.mesh.visible = false;
+  let text = '';
+  if (node.kind === 'gold') {
+    stock.gold += 18;
+    text = '+18 ✦';
+  } else if (node.kind === 'tree') {
+    stock.wood += 8;
+    stock.gold += 2;
+    text = '+8 ▰  +2 ✦';
+  } else if (node.kind === 'rock') {
+    stock.stone += 6;
+    stock.gold += 3;
+    text = '+6 ◆  +3 ✦';
+  }
+  spawnFloatingGain(new THREE.Vector3(node.x, 1, node.z), text);
+  updateResources();
+}
+
+function clearOverlappingNodes(x, z, radius) {
+  for (const n of gatherNodes) {
+    if (n.cooldown <= 0 && Math.hypot(n.x - x, n.z - z) < radius) {
+      n.cooldown = 999999; // área ocupada por construção
+      n.mesh.visible = false;
+    }
+  }
+}
+
+let ghostPos = { x: 0, z: 0 };
+
+function placementAt(x, z) {
+  let angle = buildingRotation;
+  if (buildMode === 'wall') {
+    const half = 1.5;
+    let nearest = null;
+    let best = 3.25;
+    let nearestAngle = angle;
+    for (const e of entities) {
+      if (e.dead || e.enemy || e.kind !== 'building' || e.type !== 'wall') continue;
+      const candidateAngle = wallRotationManual ? angle : (e.rotation || 0);
+      const axis = { x: Math.cos(candidateAngle), z: -Math.sin(candidateAngle) };
+      const old = { x: Math.cos(e.rotation || 0) * half, z: -Math.sin(e.rotation || 0) * half };
+      for (const sign of [-1, 1]) {
+        const end = { x: e.x + old.x * sign, z: e.z + old.z * sign };
+        for (const dir of [-1, 1]) {
+          const c = { x: end.x + axis.x * half * dir, z: end.z + axis.z * half * dir };
+          const dist = Math.hypot(c.x - x, c.z - z);
+          if (dist < best) {
+            best = dist;
+            nearest = c;
+            nearestAngle = candidateAngle;
+          }
+        }
+      }
+    }
+    if (nearest) return { x: nearest.x, z: nearest.z, angle: nearestAngle };
+  }
+  return { x: Math.round(x * 2) / 2, z: Math.round(z * 2) / 2, angle };
+}
+
+renderer.domElement.addEventListener('pointermove', e => {
+  if (!ghost) return;
+  const p = groundPoint(e);
+  if (p) {
+    const pos = placementAt(p.x, p.z);
+    ghost.position.set(pos.x, 0, pos.z);
+    ghost.rotation.y = pos.angle;
+    ghostPos = pos;
+    const okay = canPlace(buildMode, pos.x, pos.z);
+    ghost.traverse(o => {
+      if (o.material && o.material.color) o.material.color.set(okay ? '#e6d17c' : '#db7466');
+    });
+  }
+});
+
+function canPlace(type, x, z) {
+  const d = buildingDefs[type];
+  if (type === 'castle' && keep && !keep.dead) return false;
+  if (type !== 'castle' && (!keep || keep.dead)) return false;
+  if (x < -22 || x > 13.5 || Math.abs(z) > 13.5) return false;
+  for (const e of entities) {
+    if (e.dead || e.enemy || e.kind !== 'building') continue;
+    const dist = Math.hypot(x - e.x, z - e.z);
+    if (type === 'wall' && e.type === 'wall') {
+      if (dist < 2.55) return false;
+      continue;
+    }
+    const clearance = type === 'wall' || e.type === 'wall'
+      ? (d.size + e.size) * 0.47 + 0.4
+      : (d.size + e.size) * 0.54 + 0.45;
+    if (dist < clearance) return false;
+  }
+  return true;
+}
+
+renderer.domElement.addEventListener('contextmenu', e => e.preventDefault());
+renderer.domElement.addEventListener('pointerdown', e => {
+  if (e.button === 2) {
+    if (buildMode) {
+      cancelBuild();
+      return;
+    }
+    const target = getEntity(e);
+    const p = groundPoint(e);
+    if (!chosen || chosen.kind !== 'unit') return;
+    if (target && !target.dead && target.enemy) {
+      if (!battle) {
+        showToast('Use o mapa do mundo para iniciar a conquista.');
+        return;
+      }
+      for (const u of entities.filter(a => a.kind === 'unit' && !a.enemy && !a.dead && a.selected)) u.command = target;
+      showToast('Ordem de ataque emitida.');
+    } else if (p) {
+      for (const u of entities.filter(a => a.kind === 'unit' && !a.enemy && !a.dead && a.selected)) {
+        u.command = { point: new THREE.Vector3(p.x, 0, p.z) };
+      }
+    }
+    return;
+  }
+
+  if (e.button !== 0) return;
+
+  if (buildMode) {
+    const p = groundPoint(e);
+    if (!p) return;
+    const pos = placementAt(p.x, p.z);
+    if (!canPlace(buildMode, pos.x, pos.z)) {
+      showToast('Esse terreno está ocupado ou fora das fronteiras de Aurelia.');
+      return;
+    }
+    const d = buildingDefs[buildMode];
+    if (!canAfford(d.cost)) {
+      showToast('Recursos insuficientes.');
+      return;
+    }
+    spend(d.cost);
+    clearOverlappingNodes(pos.x, pos.z, d.size * 0.65);
+    const created = addEntity({ type: buildMode, x: pos.x, z: pos.z, rotation: pos.angle });
+    if (buildMode === 'castle') {
+      keep = created;
+      makeWorker(created.x - 3.6, created.z + 4.4, [
+        [created.x - 3.6, created.z + 4.4],
+        [created.x - 1.8, created.z + 5.2],
+        [created.x + 1.5, created.z + 4.8],
+        [created.x - 2.4, created.z + 5.6]
+      ]);
+      selectEntity(created, false);
+      showToast('Castelo fundado! Essa é a parte central do seu reino.');
+    } else {
+      if (buildMode === 'house') {
+        makeWorker(created.x + 1.5, created.z + 2.2, [
+          [created.x + 1.5, created.z + 2.2],
+          [keep ? keep.x : 0, (keep ? keep.z : 0) + 4.5],
+          [created.x - 1.2, created.z + 2.4]
+        ]);
+      }
+      showToast(`${d.label} erguida.`);
+    }
+    cancelBuild();
+    updateResources();
+    return;
+  }
+
+  const target = getEntity(e);
+  if (target) {
+    if (target.kind === 'unit' && target.enemy && !battle) {
+      showToast('Inicie uma conquista pelo mapa do mundo.');
+      return;
+    }
+    selectEntity(target, e.shiftKey);
+    return;
+  }
+
+  const interactable = getGatherOrCart(e);
+  if (interactable) {
+    if (interactable.kind === 'node') {
+      harvestNode(interactable.node);
+      return;
+    }
+    if (interactable.kind === 'cart') {
+      const cart = interactable.actor;
+      if (!keep || keep.dead) {
+        showToast('Construa o Castelo primeiro para negociar com as caravanas.');
+        return;
+      }
+      if (cart.clickedPass) {
+        showToast('Essa caravana já pagou seu comércio nesta passagem.');
+        return;
+      }
+      cart.clickedPass = true;
+      const bonus = 25 + getMarketCount() * 20;
+      stock.gold += bonus;
+      spawnFloatingGain(new THREE.Vector3(cart.x, 1.5, cart.z), `+${bonus} ✦ Comércio`);
+      showToast(`Caravana negociou com Aurelia: +${bonus} ✦!`);
+      updateResources();
+      return;
+    }
+  }
+
+  if (!e.shiftKey) deselect();
+});
+
+let pointerDown = null;
+renderer.domElement.addEventListener('pointerdown', e => {
+  if (e.button === 1 || (e.button === 0 && e.altKey)) {
+    pointerDown = { x: e.clientX, y: e.clientY, focus: cameraFocus.clone() };
+  }
+});
+window.addEventListener('pointermove', e => {
+  if (pointerDown) {
+    const dx = e.clientX - pointerDown.x;
+    const dy = e.clientY - pointerDown.y;
+    const scale = cameraRadius / 720;
+    const c = Math.cos(cameraYaw);
+    const s = Math.sin(cameraYaw);
+    cameraFocus.x = pointerDown.focus.x + (-dx * c + dy * s) * scale;
+    cameraFocus.z = pointerDown.focus.z + (dx * s + dy * c) * scale;
+    setCamera();
+  }
+});
+window.addEventListener('pointerup', () => (pointerDown = null));
+
+const selectionBox = document.querySelector('#selection');
+
+function deselect() {
+  for (const e of entities) {
+    e.selected = false;
+    if (e.marker) e.marker.visible = false;
+  }
+  chosen = null;
+  renderSelection();
+}
+
+function selectEntity(e, additive = false) {
+  if (!additive) {
+    for (const q of entities) {
+      q.selected = false;
+      if (q.marker) q.marker.visible = false;
+    }
+  }
+  e.selected = !e.selected;
+  if (e.marker) e.marker.visible = e.selected;
+  if (e.selected) chosen = e;
+  else chosen = entities.find(q => q.selected) || null;
+  renderSelection();
+}
+
+function getUpgradeCost(e) {
+  if (e.type === 'castle') return castleUpgradeCosts[e.level] || null;
+  return { gold: 90 + e.level * 55, stone: 60 + e.level * 40 };
+}
+
+function collectTaxes() {
+  if (!keep || keep.dead) return;
+  if (taxCooldown > 0) {
+    showToast(`Aguarde ${Math.ceil(taxCooldown)}s para a próxima cobrança.`);
+    return;
+  }
+  const amount = getTaxAmount();
+  stock.gold += amount;
+  taxCooldown = 8;
+  taxCollectedCount++;
+  spawnFloatingGain(new THREE.Vector3(keep.x, 4.5, keep.z), `+${amount} ✦ Impostos`);
+  showToast(`Impostos reais recolhidos: +${amount} ✦!`);
+  updateResources();
+  renderSelection();
+}
+
+function sellResource(resKey, qty, goldYield) {
+  if (stock[resKey] < qty) {
+    showToast('Recurso insuficiente para vender.');
+    return;
+  }
+  stock[resKey] -= qty;
+  stock.gold += goldYield;
+  if (chosen) spawnFloatingGain(new THREE.Vector3(chosen.x, 2.5, chosen.z), `+${goldYield} ✦`);
+  showToast(`Venda realizada no Mercado: +${goldYield} ✦!`);
+  updateResources();
+  renderSelection();
+}
+
+function renderSelection() {
+  if (!chosen) {
+    selectionBox.innerHTML =
+      '<div class="selection-empty"><span class="selection-mark">⌖</span><span>Selecione uma construção,<br>unidade ou recurso</span></div>';
+    return;
+  }
+  const e = chosen;
+  const isUnit = e.kind === 'unit';
+  const title = isUnit
+    ? e.className
+    : e.type === 'castle' && !e.enemy
+      ? `Castelo · ${castleTitles[e.level] || 'Fortaleza'}`
+      : (buildingDefs[e.type]?.label || 'Fortaleza');
+
+  let details = '';
+  let actions = '';
+  const maxLvl = e.type === 'castle' ? 4 : 3;
+
+  if (isUnit) {
+    const forgeBonus = e.enemy ? 0 : getForgeBonus();
+    const task = e.guard
+      ? 'Defendendo posição'
+      : e.command
+        ? (e.command.point ? 'Em deslocamento' : 'Em combate')
+        : e.enemy
+          ? 'Patrulhando muralhas'
+          : 'Aguardando ordens';
+    details =
+      `<div class="detail-grid"><div><small>ATAQUE</small><b>⚔ ${e.damage + forgeBonus * 4}</b></div>` +
+      `<div><small>ALCANCE</small><b>${e.range.toFixed(1)} m</b></div>` +
+      `<div><small>ARMADURA</small><b>◆ ${e.armor + forgeBonus * 3}</b></div>` +
+      `<div><small>VELOCIDADE</small><b>➜ ${e.speed.toFixed(1)}</b></div></div>` +
+      `<div class="unit-status"><span class="status-dot"></span>${task}</div>`;
+  } else {
+    const mult = getCastleMultiplier();
+    const prod =
+      e.type === 'castle'
+        ? `Parte central do reino · +${[0, 8, 18, 32, 50][e.level] || 50} ✦/ciclo · Bônus econômico +${(e.level - 1) * 15}%`
+        : e.type === 'house'
+          ? `Ouro +${Math.round(12 * e.level * mult)} ✦ / ciclo · +10 ✦ nos impostos`
+          : e.type === 'farm'
+            ? `Colheita +${Math.round(18 * e.level * mult)} ✦ / ciclo`
+            : e.type === 'market'
+              ? `Comércio +${Math.round(30 * e.level * mult)} ✦ / ciclo · Venda de recursos`
+              : e.type === 'mine'
+                ? `Extração +${Math.round(24 * e.level * mult)} ✦ e +${2 * e.level} ✧ / ciclo`
+                : e.type === 'lumber'
+                  ? `Madeira +${14 * e.level} ▰ / ciclo`
+                  : e.type === 'quarry'
+                    ? `Pedra +${10 * e.level} ◆ / ciclo`
+                    : e.type === 'tower'
+                      ? 'Arqueiros automáticos · alcance 9'
+                      : e.type === 'wall'
+                        ? 'Segmento defensivo · encaixe nas pontas'
+                        : e.type === 'gate'
+                          ? 'Controle de acesso do pátio'
+                          : e.type === 'barracks'
+                            ? 'Treina infantaria e arqueiros'
+                            : e.type === 'archery'
+                              ? 'Treina arqueiros de longo alcance'
+                              : e.type === 'stable'
+                                ? 'Treina cavalaria'
+                                : e.type === 'workshop'
+                                  ? 'Produz máquinas de cerco'
+                                  : e.type === 'forge'
+                                    ? `Melhora armas (+${e.level * 4}) e armaduras (+${e.level * 3})`
+                                    : 'Estrutura de apoio ao reino';
+
+    details =
+      `<div class="detail-grid building-details"><div><small>NÍVEL</small><b>◆ ${e.level} / ${maxLvl}</b></div>` +
+      `<div><small>RESISTÊNCIA</small><b>🛡 ${Math.round(e.maxHp)}</b></div></div>` +
+      `<div class="building-description">${prod}</div>`;
+
+    if (e.type === 'gate' && e.gateDoor && !e.enemy) {
+      actions += `<div class="selection-actions"><button class="small-action gate-action" data-action="gate">${e.isOpen ? '▰ Fechar portão' : '↗ Abrir portão'}</button></div>`;
+    }
+
+    if (!e.enemy) {
+      if (e.type === 'castle') {
+        const taxLabel = taxCooldown > 0 ? `⏳ Impostos (${Math.ceil(taxCooldown)}s)` : `✦ Cobrar Impostos (+${getTaxAmount()} ✦)`;
+        const taxHighlight = !tutorialDone && tutorialStep === 1 ? ' tutorial-target' : '';
+        actions += `<div class="selection-actions"><button class="small-action gold-action${taxHighlight}" data-action="tax" ${taxCooldown > 0 ? 'disabled' : ''}>${taxLabel}</button></div>`;
+      }
+
+      if (e.type === 'market') {
+        actions +=
+          `<div class="selection-actions">` +
+          `<button class="small-action gold-action" data-sell="wood" ${stock.wood < 25 ? 'disabled' : ''}>Vender 25▰ → +24✦</button>` +
+          `<button class="small-action gold-action" data-sell="stone" ${stock.stone < 20 ? 'disabled' : ''}>Vender 20◆ → +28✦</button>` +
+          `</div>`;
+      }
+
+      const upgCost = getUpgradeCost(e);
+      const upgHighlight = !tutorialDone && tutorialStep === 4 && e.type === 'castle' ? ' tutorial-target' : '';
+      actions +=
+        `<div class="selection-actions">` +
+        `<button class="small-action${upgHighlight}" data-action="upgrade" ${e.level >= maxLvl ? 'disabled' : ''}>` +
+        `${e.level >= maxLvl ? '✓ Nível máximo' : '⬆ Melhorar · ' + costText(upgCost)}</button>` +
+        `${['barracks', 'archery', 'stable', 'workshop'].includes(e.type) ? '<button class="small-action" data-action="train">♟ Tropas</button>' : ''}` +
+        `</div>`;
+    } else {
+      details += '<div class="unit-status hostile-status"><span class="status-dot"></span>Território hostil · guarnição ativa</div>';
+    }
+  }
+
+  selectionBox.innerHTML =
+    `<div class="selected-type">${e.enemy ? '⚑ FORTALEZA INIMIGA' : isUnit ? 'UNIDADE · AURELIA' : 'ESTRUTURA · AURELIA'}</div>` +
+    `<div class="selected-title">${title}</div>` +
+    `<div class="health-line"><i style="width:${Math.max(0, (e.hp / e.maxHp) * 100)}%"></i></div>` +
+    `<div class="health-caption"><span>VIDA</span><b>${Math.ceil(e.hp)} / ${e.maxHp}</b></div>` +
+    details +
+    actions;
+
+  selectionBox.querySelector('[data-action="upgrade"]')?.addEventListener('click', () => upgrade(e));
+  selectionBox.querySelector('[data-action="train"]')?.addEventListener('click', () => openTraining(e));
+  selectionBox.querySelector('[data-action="gate"]')?.addEventListener('click', () => toggleGate(e));
+  selectionBox.querySelector('[data-action="tax"]')?.addEventListener('click', collectTaxes);
+  selectionBox.querySelector('[data-sell="wood"]')?.addEventListener('click', () => sellResource('wood', 25, 24));
+  selectionBox.querySelector('[data-sell="stone"]')?.addEventListener('click', () => sellResource('stone', 20, 28));
+}
+
+function toggleGate(e) {
+  if (!e.gateDoor) return;
+  e.isOpen = !e.isOpen;
+  e.gateDoor.rotation.y = e.isOpen ? Math.PI / 2 : 0;
+  showToast(e.isOpen ? 'Portão aberto — caminho livre.' : 'Portão fechado — entrada protegida.');
+  renderSelection();
+}
+
+function rebuildBuilding(e) {
+  const old = e.mesh;
+  old.traverse(o => {
+    if (o.userData.flag) {
+      const i = flags.indexOf(o);
+      if (i >= 0) flags.splice(i, 1);
+    }
+  });
+  scene.remove(old);
+  const mesh = makeBuildingModel(e.type, e.enemy, false, e.level);
+  mesh.position.set(e.x, 0, e.z);
+  mesh.rotation.y = e.rotation || 0;
+  if (e.type === 'castle') mesh.scale.setScalar(1.2);
+  mesh.traverse(o => {
+    if (o.isMesh) {
+      o.castShadow = true;
+      o.receiveShadow = true;
+    }
+  });
+  if (e.type === 'gate' && mesh.userData.gateDoor && e.isOpen) mesh.userData.gateDoor.rotation.y = Math.PI / 2;
+  const marker = new THREE.Mesh(
+    new THREE.RingGeometry(0.72, 0.79, 36),
+    new THREE.MeshBasicMaterial({ color: '#f1cf69', transparent: true, opacity: 0.9, side: THREE.DoubleSide })
+  );
+  marker.rotation.x = -Math.PI / 2;
+  marker.position.y = 0.055;
+  marker.scale.set(Math.max(1.2, e.size * 0.62), Math.max(1.2, e.size * 0.62), 1);
+  marker.visible = !!e.selected;
+  mesh.add(marker);
+  e.mesh = mesh;
+  e.marker = marker;
+  e.gateDoor = mesh.userData.gateDoor || null;
+  mesh.userData.entity = e;
+  scene.add(mesh);
+}
+
+function upgrade(e) {
+  if (e.enemy) {
+    showToast('Não é possível melhorar uma estrutura inimiga.');
+    return;
+  }
+  const maxLvl = e.type === 'castle' ? 4 : 3;
+  if (e.level >= maxLvl) {
+    showToast('Nível máximo alcançado.');
+    return;
+  }
+  const cost = getUpgradeCost(e);
+  if (!canAfford(cost)) {
+    showToast('Faltam recursos para essa melhoria.');
+    return;
+  }
+  spend(cost);
+  e.level++;
+  e.maxHp = Math.round(e.maxHp * 1.25);
+  e.hp = Math.min(e.maxHp, e.hp + Math.round(e.maxHp * 0.25));
+  rebuildBuilding(e);
+
+  if (e.type === 'castle') {
+    const title = castleTitles[e.level] || `Nível ${e.level}`;
+    const rewardGuard = e.level === 2 ? 'swords' : e.level === 3 ? 'archer' : 'knight';
+    addUnit(rewardGuard, e.x + (e.level - 2) * 1.3, e.z + 5.6);
+    showToast(`Castelo evoluiu para ${title}! (+1 ${unitDefs[rewardGuard].label} na guarda)`);
+  } else {
+    showToast(`Nível ${e.level} — ${buildingDefs[e.type].label} foi reforçada!`);
+  }
+  updateResources();
+  renderSelection();
+}
+
+function openTraining(e) {
+  const types =
+    e.type === 'archery'
+      ? ['archer']
+      : e.type === 'stable'
+        ? ['knight']
+        : e.type === 'workshop'
+          ? ['catapult']
+          : ['swords', 'pike', 'archer'];
+  selectionBox.innerHTML +=
+    '<div class="selection-actions">' +
+    types.map(t => `<button class="small-action" data-unit="${t}">${unitDefs[t].icon} ${unitDefs[t].label} · ${costText(unitDefs[t].cost)}</button>`).join('') +
+    '</div>';
+  selectionBox.querySelectorAll('[data-unit]').forEach(b => b.addEventListener('click', () => train(b.dataset.unit, e)));
+}
+
+function train(type, building) {
+  const d = unitDefs[type];
+  if (!canAfford(d.cost)) {
+    showToast('Recursos insuficientes para treinar.');
+    return;
+  }
+  if (entities.filter(e => e.kind === 'unit' && !e.enemy && !e.dead).length >= 30) {
+    showToast('Limite da guarnição atingido.');
+    return;
+  }
+  spend(d.cost);
+  addUnit(type, building.x + 2 + (Math.random() - 0.5), building.z + 2.4 + (Math.random() - 0.5));
+  showToast(`${d.label} treinado no ${buildingDefs[building.type].label.toLowerCase()}.`);
+  updateResources();
+  renderSelection();
+}
+
+// Sistema de Tutorial (6 passos) + Missões de Reino (recompensam ouro e cristal!)
+const tutorialSteps = [
+  {
+    title: 'Funde seu Castelo Central',
+    text: 'Você começou sem nada! Clique em Castelo na barra inferior (Grátis) e posicione a parte central do seu reino.',
+    reward: 'Desbloqueia o reino',
+    highlight: ['castle'],
+    progress: () => (keep && !keep.dead ? 1 : 0)
+  },
+  {
+    title: 'Ganhe suas Primeiras Moedas',
+    text: 'Selecione o Castelo e clique em Cobrar Impostos, ou clique em árvores, pedras e veias de ouro no mapa até juntar 60 ✦ e 40 ▰.',
+    reward: 'Meta: 60 ✦ e 40 ▰',
+    highlight: [],
+    progress: () => Math.min(1, (Math.min(stock.gold, 60) / 60 + Math.min(stock.wood, 40) / 40) / 2)
+  },
+  {
+    title: 'Primeira Renda Automática',
+    text: 'Construa uma Casa ou Fazenda para começar a gerar dinheiro automaticamente a cada ciclo.',
+    reward: 'Bônus: +45 ✦',
+    highlight: ['house', 'farm'],
+    onComplete: () => {
+      stock.gold += 45;
+      showToast('Boa! Casa/Fazenda erguida: +45 ✦ de bônus!');
+    },
+    progress: () => (entities.some(e => !e.dead && !e.enemy && (e.type === 'house' || e.type === 'farm')) ? 1 : 0)
+  },
+  {
+    title: 'Abasteça seu Reino',
+    text: 'Construa uma Serraria, Pedreira ou Mercado para produzir recursos e fortalecer sua economia.',
+    reward: 'Bônus: +60 ✦ +30 ◆',
+    highlight: ['lumber', 'quarry', 'market'],
+    onComplete: () => {
+      stock.gold += 60;
+      stock.stone += 30;
+      showToast('Economia em marcha! +60 ✦ e +30 ◆ recebidos.');
+    },
+    progress: () =>
+      entities.some(e => !e.dead && !e.enemy && ['lumber', 'quarry', 'market', 'mine'].includes(e.type)) ? 1 : 0
+  },
+  {
+    title: 'Melhore o Castelo',
+    text: 'Selecione o seu Castelo central e clique em Melhorar para evoluí-lo ao Nível 2 (Castelo Fortificado).',
+    reward: 'Bônus: +80 ✦ +10 ✧',
+    highlight: [],
+    onComplete: () => {
+      stock.gold += 80;
+      stock.crystal += 10;
+      showToast('Castelo evoluído! +80 ✦ e +10 ✧ de recompensa.');
+    },
+    progress: () => (keep && !keep.dead && keep.level >= 2 ? 1 : 0)
+  },
+  {
+    title: 'Organize a Defesa',
+    text: 'Construa um Quartel (ou Torre) e garanta pelo menos 2 soldados treinados para proteger Aurelia.',
+    reward: 'Recompensa Final: +120 ✦',
+    highlight: ['barracks', 'tower'],
+    onComplete: () => {
+      stock.gold += 120;
+      showToast('Tutorial concluído! +120 ✦ recebidos. Expanda o reino!');
+    },
+    progress: () => {
+      const hasMil = entities.some(e => !e.dead && !e.enemy && (e.type === 'barracks' || e.type === 'tower' || e.type === 'archery'));
+      const units = entities.filter(e => !e.dead && !e.enemy && e.kind === 'unit').length;
+      return Math.min(1, (hasMil ? 0.5 : 0) + Math.min(units, 2) * 0.25);
+    }
+  }
+];
+
+const kingdomMissions = [
+  {
+    title: 'Rota do Comércio',
+    text: 'Construa um Mercado ou uma Mina Real para multiplicar seus lucros.',
+    reward: 'Recompensa: +140 ✦',
+    onComplete: () => { stock.gold += 140; showToast('Missão cumprida! +140 ✦.'); },
+    check: () => entities.some(e => !e.dead && !e.enemy && (e.type === 'market' || e.type === 'mine'))
+  },
+  {
+    title: 'Fortaleza Real',
+    text: 'Evolua o Castelo central para o Nível 3.',
+    reward: 'Recompensa: +220 ✦ +15 ✧',
+    onComplete: () => { stock.gold += 220; stock.crystal += 15; showToast('Fortaleza Real erguida! +220 ✦ +15 ✧.'); },
+    check: () => !!(keep && !keep.dead && keep.level >= 3)
+  },
+  {
+    title: 'Cofres Transbordando',
+    text: 'Alcance uma renda passiva de +100 ✦/ciclo.',
+    reward: 'Recompensa: +250 ✦ +15 ✧',
+    onComplete: () => { stock.gold += 250; stock.crystal += 15; showToast('Economia próspera! +250 ✦ +15 ✧.'); },
+    check: () => getGoldPerCycle() >= 100
+  },
+  {
+    title: 'Cidadela Imperial',
+    text: 'Evolua o Castelo para o Nível 4 (Cidadela Imperial).',
+    reward: 'Recompensa: +400 ✦ +30 ✧',
+    onComplete: () => { stock.gold += 400; stock.crystal += 30; showToast('Cidadela Imperial alcançada! +400 ✦ +30 ✧.'); },
+    check: () => !!(keep && !keep.dead && keep.level >= 4)
+  },
+  {
+    title: 'Conquista de Aurelia',
+    text: 'Abra o Mapa do Mundo e conquiste a Fortaleza Rubra no leste.',
+    reward: 'Recompensa: +500 ✦ +40 ✧',
+    onComplete: () => { stock.gold += 500; stock.crystal += 40; showToast('Reino supremo! +500 ✦ +40 ✧.'); },
+    check: () => conquered
+  }
+];
+
+function refreshMissionUI() {
+  const tagEl = document.querySelector('#missionTag');
+  const titleEl = document.querySelector('#missionTitle');
+  const textEl = document.querySelector('#missionText');
+  const rewardEl = document.querySelector('#missionReward');
+  const progEl = document.querySelector('#missionProgress');
+  const skipBtn = document.querySelector('#skipTutorial');
+
+  // Avança etapas concluídas
+  if (!tutorialDone) {
+    while (!tutorialDone && tutorialStep < tutorialSteps.length) {
+      const step = tutorialSteps[tutorialStep];
+      if (step.progress() >= 1) {
+        if (step.onComplete) step.onComplete();
+        tutorialStep++;
+        if (tutorialStep >= tutorialSteps.length) {
+          tutorialDone = true;
+        }
+        // Atualiza displays sem loop infinito
+        for (const k of Object.keys(stock)) {
+          document.querySelector('#' + k).textContent = Math.floor(stock[k]).toLocaleString('pt-BR');
+        }
+      } else {
+        break;
+      }
+    }
+  }
+
+  if (tutorialDone) {
+    while (missionIndex < kingdomMissions.length && kingdomMissions[missionIndex].check()) {
+      const m = kingdomMissions[missionIndex];
+      if (m.onComplete) m.onComplete();
+      missionIndex++;
+      for (const k of Object.keys(stock)) {
+        document.querySelector('#' + k).textContent = Math.floor(stock[k]).toLocaleString('pt-BR');
+      }
+    }
+  }
+
+  document.querySelectorAll('.build-item').forEach(b => b.classList.remove('tutorial-target'));
+
+  if (!tutorialDone) {
+    const step = tutorialSteps[tutorialStep];
+    tagEl.textContent = `TUTORIAL · ${tutorialStep + 1}/${tutorialSteps.length}`;
+    titleEl.textContent = step.title;
+    textEl.textContent = step.text;
+    rewardEl.textContent = step.reward || '';
+    progEl.style.width = `${Math.max(8, Math.round(step.progress() * 100))}%`;
+    skipBtn.classList.remove('hidden');
+    for (const key of step.highlight || []) {
+      const btn = buildList.querySelector(`[data-build="${key}"]`);
+      if (btn) btn.classList.add('tutorial-target');
+    }
+  } else {
+    skipBtn.classList.add('hidden');
+    if (missionIndex < kingdomMissions.length) {
+      const m = kingdomMissions[missionIndex];
+      tagEl.textContent = `MISSÃO DO REINO · ${missionIndex + 1}/${kingdomMissions.length}`;
+      titleEl.textContent = m.title;
+      textEl.textContent = m.text;
+      rewardEl.textContent = m.reward;
+      progEl.style.width = `${Math.round(((missionIndex + 0.2) / kingdomMissions.length) * 100)}%`;
+    } else {
+      tagEl.textContent = 'REINO DE AURELIA';
+      titleEl.textContent = 'Império Consolidado';
+      textEl.textContent = 'Todas as metas reais foram cumpridas! Continue expandindo seu império.';
+      rewardEl.textContent = '✦ Glória Eterna';
+      progEl.style.width = '100%';
+    }
+  }
+}
+
+document.querySelector('#skipTutorial').addEventListener('click', () => {
+  tutorialDone = true;
+  showToast('Tutorial pulado. Construa o Castelo central quando quiser começar!');
+  updateResources();
+  renderSelection();
+});
+
+buildList.addEventListener('click', e => {
+  const b = e.target.closest('[data-build]');
+  if (!b) return;
+  const type = b.dataset.build;
+  if (type === 'castle' && keep && !keep.dead) {
+    showToast('Você já construiu o Castelo central. Selecione-o no mapa para melhorar.');
+    return;
+  }
+  if (type !== 'castle' && (!keep || keep.dead)) {
+    showToast('Construa primeiro o Castelo central!');
+    return;
+  }
+  if (!canAfford(buildingDefs[type].cost)) {
+    showToast('Recursos insuficientes. Colete impostos ou recursos no mapa!');
+    return;
+  }
+  setBuildMode(type);
+});
+
+document.querySelector('#scrollBuild').addEventListener('click', () => buildList.scrollBy({ left: 230, behavior: 'smooth' }));
+
+renderer.domElement.addEventListener(
+  'wheel',
+  e => {
+    cameraRadius = Math.max(22, Math.min(67, cameraRadius + e.deltaY * 0.035));
+    setCamera();
+  },
+  { passive: true }
+);
+
+window.addEventListener('keydown', e => {
+  if (e.key === 'Escape') {
+    cancelBuild();
+    document.querySelector('#worldModal').classList.remove('open');
+  }
+  if (e.key.toLowerCase() === 'q' || e.key.toLowerCase() === 'e') {
+    if (buildMode) {
+      buildingRotation += e.key.toLowerCase() === 'q' ? Math.PI / 2 : -Math.PI / 2;
+      if (buildMode === 'wall') wallRotationManual = true;
+      if (ghost) ghost.rotation.y = buildingRotation;
+    } else {
+      cameraYaw += e.key.toLowerCase() === 'q' ? -0.12 : 0.12;
+      setCamera();
+    }
+  }
+  const step = cameraRadius * 0.045;
+  const c = Math.cos(cameraYaw);
+  const s = Math.sin(cameraYaw);
+  if (e.key.toLowerCase() === 'w' || e.key === 'ArrowUp') {
+    cameraFocus.x -= s * step;
+    cameraFocus.z -= c * step;
+    setCamera();
+  }
+  if (e.key.toLowerCase() === 's' || e.key === 'ArrowDown') {
+    cameraFocus.x += s * step;
+    cameraFocus.z += c * step;
+    setCamera();
+  }
+  if (e.key.toLowerCase() === 'a' || e.key === 'ArrowLeft') {
+    cameraFocus.x -= c * step;
+    cameraFocus.z += s * step;
+    setCamera();
+  }
+  if (e.key.toLowerCase() === 'd' || e.key === 'ArrowRight') {
+    cameraFocus.x += c * step;
+    cameraFocus.z -= s * step;
+    setCamera();
+  }
+});
+
+function endHomeRaid(message) {
+  homeRaid = false;
+  battle = false;
+  homeRaidEnemies = [];
+  document.querySelector('#battleBanner').classList.remove('active');
+  document.querySelector('#battleBanner b').textContent = 'INVASÃO À FORTALEZA RUBRA';
+  document.querySelector('#retreat').disabled = false;
+  document.querySelector('#retreat').textContent = 'RECUAR';
+  showToast(message);
+}
+
+function startHomeRaid() {
+  if (!keep || keep.dead) return;
+  homeRaidTriggered = true;
+  homeRaid = true;
+  battle = true;
+  document.querySelector('#battleBanner').classList.add('active');
+  document.querySelector('#battleBanner b').textContent = 'INVASÃO AO CASTELO DE AURELIA';
+  document.querySelector('#retreat').textContent = 'DEFENDER';
+  document.querySelector('#worldModal').classList.remove('open');
+  cameraFocus.set(keep.x, 0, keep.z);
+  cameraRadius = 39;
+  setCamera();
+  const gate = entities.find(e => !e.dead && !e.enemy && e.type === 'gate');
+  const target = gate || keep;
+  homeRaidEnemies = [];
+  for (const [i, kind] of ['swords', 'swords', 'pike', 'swords', 'catapult'].entries()) {
+    const x = keep.x + (i - 2) * 1.4;
+    const z = keep.z + 15 + i * 0.42;
+    const unit = addUnit(kind, x, z, true);
+    unit.homeRaid = true;
+    unit.command = target;
+    homeRaidEnemies.push(unit);
+  }
+  showToast('Invasão! Os atacantes estão avançando contra seu reino!');
+}
+
+function battleStart() {
+  if (!keep || keep.dead) {
+    showToast('Construa o Castelo central antes de partir para a conquista.');
+    return;
+  }
+  if (homeRaid) {
+    showToast('Defenda o castelo antes de partir para a conquista.');
+    return;
+  }
+  if (conquered) {
+    showToast('A Fortaleza Rubra já foi conquistada!');
+    return;
+  }
+  battle = true;
+  document.querySelector('#worldModal').classList.remove('open');
+  document.querySelector('#battleBanner').classList.add('active');
+  document.querySelector('#attackButton').disabled = true;
+  cameraFocus.set(29, 0, -1);
+  cameraRadius = 31;
+  setCamera();
+
+  const recruits = entities.filter(e => e.kind === 'unit' && !e.enemy && !e.dead && !e.guard);
+  const roster = recruits.slice(0, 8).map(u => u.type);
+  while (roster.length < 3) roster.push(roster.length === 2 ? 'archer' : 'swords');
+  deselect();
+  let firstRaid = null;
+  for (let i = 0; i < roster.length; i++) {
+    const kind = roster[i];
+    const raid = addUnit(kind, 14 + (i % 3) * 1.6, -3 + Math.floor(i / 3) * 1.8, false);
+    raid.raider = true;
+    raid.selected = true;
+    raid.marker.visible = true;
+    if (!firstRaid) firstRaid = raid;
+  }
+  chosen = firstRaid;
+  renderSelection();
+  showToast('Tropas desembarcadas. Clique com o botão direito para comandar.');
+}
+
+document.querySelector('#worldButton').addEventListener('click', () => document.querySelector('#worldModal').classList.add('open'));
+document.querySelector('#closeWorld').addEventListener('click', () => document.querySelector('#worldModal').classList.remove('open'));
+document.querySelector('#attackButton').addEventListener('click', battleStart);
+document.querySelector('#retreat').addEventListener('click', () => {
+  if (homeRaid) {
+    showToast('Mantenha os defensores junto ao reino!');
+    return;
+  }
+  battle = false;
+  document.querySelector('#battleBanner').classList.remove('active');
+  document.querySelector('#battleBanner b').textContent = 'INVASÃO À FORTALEZA RUBRA';
+  document.querySelector('#retreat').textContent = 'RECUAR';
+  cameraFocus.set(keep ? keep.x : 0, 0, keep ? keep.z : 0);
+  cameraRadius = 39;
+  setCamera();
+  showToast('Tropas recuaram para Aurelia.');
+});
+document.querySelector('#pause').addEventListener('click', e => {
+  paused = !paused;
+  e.currentTarget.textContent = paused ? '▶' : 'Ⅱ';
+  showToast(paused ? 'Jogo pausado.' : 'Comando retomado.');
+});
+
+function fire(attacker, target) {
+  attacker.attackCooldown = attacker.type === 'catapult' ? 3.4 : attacker.kind === 'unit' ? (attacker.range > 2 ? 1.35 : 0.95) : 1.5;
+  if (attacker.mesh.userData.siegeArm) attacker.mesh.userData.siegeArm.rotation.x = -0.25;
+  const dmg = attacker.kind === 'building' ? 24 : attacker.damage + (attacker.enemy ? 0 : getForgeBonus() * 4);
+  const ranged = attacker.range > 2 || attacker.kind === 'building';
+  if (ranged) {
+    const cat = attacker.type === 'catapult';
+    const arrow = attacker.type === 'archer' || attacker.kind === 'building';
+    const projectile = cat
+      ? new THREE.Mesh(new THREE.DodecahedronGeometry(0.32, 0), mats.darkstone)
+      : arrow
+        ? new THREE.Mesh(new THREE.CylinderGeometry(0.035, 0.07, 0.72, 5), mats.gold)
+        : new THREE.Mesh(new THREE.SphereGeometry(0.11, 7, 6), mats.gold);
+    const origin = new THREE.Vector3(attacker.x, attacker.kind === 'building' ? 5.5 : (attacker.mesh.position.y || 0) + 1.55, attacker.z);
+    projectile.position.copy(origin);
+    projectile.quaternion.setFromUnitVectors(
+      new THREE.Vector3(0, 1, 0),
+      new THREE.Vector3(target.x - origin.x, 0, target.z - origin.z).normalize()
+    );
+    scene.add(projectile);
+    projectiles.push({
+      mesh: projectile,
+      target,
+      damage: dmg,
+      life: 0,
+      duration: cat ? 1.15 : 0.5,
+      origin,
+      arc: cat ? 4 : 1.5,
+      enemy: attacker.enemy
+    });
+  } else {
+    if (attacker.mesh.userData.limbs) attacker.mesh.userData.limbs.rightArm.rotation.x = -1.05;
+    damageEntity(target, dmg);
+  }
+}
+
+function nearestEnemy(e) {
+  let best = null;
+  let dist = Infinity;
+  for (const q of entities) {
+    if (q.dead || q.enemy === e.enemy || q.kind === 'projectile') continue;
+    if (!battle && !e.enemy) continue;
+    if (e.kind === 'unit' && q.kind === 'building' && q.type !== 'castle') continue;
+    const d = Math.hypot(e.x - q.x, e.z - q.z);
+    if (d < dist) {
+      dist = d;
+      best = q;
+    }
+  }
+  return best;
+}
+
+function moveUnit(e, dt) {
+  const animateWalk = (tx, tz) => {
+    const dx = tx - e.x;
+    const dz = tz - e.z;
+    const dist = Math.hypot(dx, dz);
+    if (dist < 0.28) return false;
+    const step = Math.min(dist, e.speed * dt);
+    e.x += (dx / dist) * step;
+    e.z += (dz / dist) * step;
+    e.mesh.position.set(e.x, 0.035 + Math.abs(Math.sin(e.phase)) * 0.055, e.z);
+    e.mesh.rotation.y = Math.atan2(dx, dz);
+    e.phase += dt * e.speed * 6.5;
+    const l = e.mesh.userData.limbs;
+    if (l) {
+      const swing = Math.sin(e.phase) * 0.62;
+      l.leftLeg.rotation.x = swing;
+      l.rightLeg.rotation.x = -swing;
+      l.leftArm.rotation.x = -swing * 0.65;
+      l.rightArm.rotation.x = swing * 0.65;
+    }
+    return true;
+  };
+
+  const idle = () => {
+    if (!e.guard) e.mesh.position.y = 0;
+    const l = e.mesh.userData.limbs;
+    if (l) {
+      l.leftLeg.rotation.x = THREE.MathUtils.damp(l.leftLeg.rotation.x, 0, 8, dt);
+      l.rightLeg.rotation.x = THREE.MathUtils.damp(l.rightLeg.rotation.x, 0, 8, dt);
+      l.leftArm.rotation.x = THREE.MathUtils.damp(l.leftArm.rotation.x, 0, 8, dt);
+      l.rightArm.rotation.x = THREE.MathUtils.damp(l.rightArm.rotation.x, 0, 8, dt);
+    }
+  };
+
+  const routeGate = (tx, tz) => {
+    if (e.enemy || e.raider) return false;
+    const wallCount = entities.filter(v => !v.dead && !v.enemy && v.type === 'wall').length;
+    if (wallCount < 4) return false;
+    const gate = entities.find(v => !v.dead && v.type === 'gate' && !v.enemy);
+    if (!gate || gate.isOpen) return false;
+    const cx = keep ? keep.x : 0;
+    const cz = keep ? keep.z : 0;
+    const inside = (x, z) => Math.abs(x - cx) < 11.2 && z > cz - 10.2 && z < gate.z - 0.5;
+    const targetInside = inside(tx, tz);
+    const nowInside = inside(e.x, e.z);
+    if (!e.gateTransit && targetInside === nowInside) return false;
+    if (!e.gateTransit) e.gateTransit = { inside: nowInside, destinationInside: targetInside, stage: 0 };
+    if (e.gateTransit.destinationInside !== targetInside) {
+      e.gateTransit = null;
+      return false;
+    }
+    const entry = e.gateTransit.inside ? { x: gate.x, z: gate.z - 1.65 } : { x: gate.x, z: gate.z + 1.65 };
+    const exit = e.gateTransit.inside ? { x: gate.x, z: gate.z + 1.65 } : { x: gate.x, z: gate.z - 1.65 };
+    if (e.gateTransit.stage === 0) {
+      if (Math.hypot(entry.x - e.x, entry.z - e.z) > 0.48) {
+        animateWalk(entry.x, entry.z);
+        return true;
+      }
+      if (!gate.isOpen) {
+        idle();
+        return true;
+      }
+      e.gateTransit.stage = 1;
+    }
+    if (e.gateTransit.stage === 1) {
+      if (Math.hypot(exit.x - e.x, exit.z - e.z) > 0.48) {
+        animateWalk(exit.x, exit.z);
+        return true;
+      }
+      e.gateTransit = null;
+      return false;
+    }
+    return false;
+  };
+
+  if (e.guard && !e.command) {
+    if (battle) {
+      const enemy = nearestEnemy(e);
+      if (enemy && Math.hypot(enemy.x - e.x, enemy.z - e.z) < e.range && e.attackCooldown <= 0) fire(e, enemy);
+    }
+    idle();
+    return;
+  }
+
+  if (e.command?.point) {
+    const p = e.command.point;
+    if (routeGate(p.x, p.z)) return;
+    if (animateWalk(p.x, p.z)) return;
+    e.command = null;
+    idle();
+  }
+
+  let target = e.command && !e.command.point ? e.command : null;
+  if (target?.dead) {
+    e.command = null;
+    target = null;
+  }
+  if (e.homeRaid && target?.type === 'gate' && target.isOpen && keep && !keep.dead) target = keep;
+  if (!target && battle) {
+    const candidate = nearestEnemy(e);
+    if (candidate && Math.hypot(e.x - candidate.x, e.z - candidate.z) < 10) target = candidate;
+  }
+
+  if (target) {
+    let combatTarget = target;
+    if (e.raider && battle && target.enemy && target.kind === 'building' && target.type === 'castle') {
+      const gate = entities.find(v => !v.dead && v.enemy && v.type === 'gate');
+      if (gate && !gate.isOpen) combatTarget = gate;
+    }
+    if (routeGate(combatTarget.x, combatTarget.z)) return;
+    const dx = combatTarget.x - e.x;
+    const dz = combatTarget.z - e.z;
+    const dist = Math.hypot(dx, dz);
+    const reach = e.range + (combatTarget.kind === 'building' ? 1.8 : 0.4);
+    if (dist > reach) {
+      animateWalk(combatTarget.x, combatTarget.z);
+    } else {
+      idle();
+      if (e.attackCooldown <= 0) fire(e, combatTarget);
+    }
+    return;
+  }
+
+  if (e.enemy && e.patrol?.length) {
+    const waypoint = e.patrol[e.patrolIndex % e.patrol.length];
+    if (Math.hypot(waypoint[0] - e.x, waypoint[1] - e.z) < 0.5) e.patrolIndex = (e.patrolIndex + 1) % e.patrol.length;
+    const next = e.patrol[e.patrolIndex];
+    animateWalk(next[0], next[1]);
+    return;
+  }
+  idle();
+}
+
+function damageEntity(e, dmg) {
+  if (e.dead) return;
+  if (e.kind === 'unit') {
+    const armor = e.armor + (e.enemy ? 0 : getForgeBonus() * 3);
+    dmg = Math.max(1, dmg - armor * 0.18);
+  }
+  if (e.kind === 'building' && (e.type === 'wall' || e.type === 'gate')) {
+    e.cracks = e.cracks || 0;
+    if (e.cracks < 5) {
+      const crack = new THREE.Mesh(new THREE.BoxGeometry(0.075, 0.72, 0.055), mats.darkstone);
+      crack.position.set((Math.random() - 0.5) * 1.8, 1.35, e.type === 'gate' ? 0.34 : 0.48);
+      crack.rotation.z = (Math.random() - 0.5) * 0.75;
+      e.mesh.add(crack);
+      e.cracks++;
+    }
+  }
+  e.hp -= dmg;
+  if (e.hp <= 0) {
+    e.hp = 0;
+    e.dead = true;
+    scene.remove(e.mesh);
+
+    if (e.enemy && e.kind === 'unit') {
+      const loot = e.type === 'catapult' || e.type === 'knight' ? 40 : 25;
+      stock.gold += loot;
+      spawnFloatingGain(new THREE.Vector3(e.x, 1.5, e.z), `+${loot} ✦ Saque`);
+      updateResources();
+    }
+
+    if (e === enemyKeep) {
+      conquered = true;
+      battle = false;
+      document.querySelector('#battleBanner').classList.remove('active');
+      document.querySelector('#attackButton').disabled = true;
+      document.querySelector('#attackButton').textContent = '✓  FORTALEZA CONQUISTADA';
+      document.querySelector('#enemyNodeLabel').textContent = 'AURELIA';
+      document.querySelector('#enemyTitle').textContent = 'Fortaleza conquistada';
+      document.querySelector('#enemyStatus').textContent = 'Território agora pertence ao seu reino';
+      stock.gold += 300;
+      stock.stone += 180;
+      updateResources();
+      showToast('Vitória! Aurelia recebe 300 de ouro e 180 de pedra.');
+      cameraFocus.set(keep ? keep.x : 0, 0, keep ? keep.z : 0);
+      cameraRadius = 39;
+      setCamera();
+    } else if (e === keep) {
+      keep = null;
+      if (homeRaid) endHomeRaid('O Castelo central caiu durante a invasão. Reconstrua seu Castelo!');
+      else showToast('Seu Castelo central foi destruído! Reconstrua-o na barra inferior.');
+      updateResources();
+    }
+    if (chosen === e) {
+      chosen = null;
+      renderSelection();
+    }
+  }
+}
+
+let prev = performance.now();
+let lastCooldownLabel = 0;
+
+function animate(now) {
+  requestAnimationFrame(animate);
+  const dt = Math.min(0.05, (now - prev) / 1000);
+  prev = now;
+
+  if (!paused) {
+    elapsed += dt;
+    if (tutorialDone) postTutorialElapsed += dt;
+
+    if (taxCooldown > 0) {
+      taxCooldown = Math.max(0, taxCooldown - dt);
+      if (chosen && chosen.type === 'castle' && !chosen.enemy) {
+        const sec = Math.ceil(taxCooldown);
+        if (sec !== lastCooldownLabel) {
+          lastCooldownLabel = sec;
+          renderSelection();
+        }
+      }
+    }
+
+    // Regeneração de recursos coletáveis no mapa
+    for (const n of gatherNodes) {
+      if (n.cooldown > 0 && n.cooldown < 99999) {
+        n.cooldown -= dt;
+        if (n.cooldown <= 0) {
+          n.cooldown = 0;
+          n.mesh.visible = true;
+        }
+      }
+    }
+
+    resourceClock += dt;
+    if (resourceClock > 6) {
+      resourceClock = 0;
+      const mult = getCastleMultiplier();
+      let goldGain = 0;
+      for (const e of entities) {
+        if (e.dead || e.enemy || e.kind !== 'building') continue;
+        if (e.type === 'lumber') stock.wood += 14 * e.level;
+        if (e.type === 'quarry') stock.stone += 10 * e.level;
+        if (e.type === 'house') goldGain += Math.round(12 * e.level * mult);
+        if (e.type === 'farm') goldGain += Math.round(18 * e.level * mult);
+        if (e.type === 'market') goldGain += Math.round(30 * e.level * mult);
+        if (e.type === 'mine') {
+          goldGain += Math.round(24 * e.level * mult);
+          stock.crystal += 2 * e.level;
+        }
+        if (e.type === 'castle') {
+          goldGain += [0, 8, 18, 32, 50][e.level] || 50;
+          if (e.level >= 4) stock.crystal += 3;
+        }
+      }
+      if (goldGain > 0) {
+        stock.gold += goldGain;
+        if (keep && !keep.dead) spawnFloatingGain(new THREE.Vector3(keep.x, 4.2, keep.z), `+${goldGain} ✦`);
+      }
+      updateResources();
+    }
+
+    if (elapsed > 0 && Math.floor(elapsed / 65) + 1 > day) {
+      day = Math.floor(elapsed / 65) + 1;
+      document.querySelector('#day').textContent = String(day).padStart(2, '0');
+    }
+
+    for (const e of entities) {
+      if (e.dead) continue;
+      if (e.attackCooldown > 0) e.attackCooldown -= dt;
+      if (e.mesh.userData.siegeArm) e.mesh.userData.siegeArm.rotation.x = THREE.MathUtils.damp(e.mesh.userData.siegeArm.rotation.x, 0, 2, dt);
+      if (e.mesh.userData.beacon) e.mesh.userData.beacon.rotation.y += dt * 1.4;
+      if (e.kind === 'unit') moveUnit(e, dt);
+      if (e.kind === 'building' && e.type === 'tower' && battle) {
+        const t = nearestEnemy(e);
+        if (t && Math.hypot(t.x - e.x, t.z - e.z) < e.range && e.attackCooldown <= 0) fire(e, t);
+        e.attackCooldown = Math.max(0, e.attackCooldown);
+      }
+    }
+
+    for (let i = projectiles.length - 1; i >= 0; i--) {
+      const p = projectiles[i];
+      const t = p.target;
+      if (!t || t.dead) {
+        scene.remove(p.mesh);
+        projectiles.splice(i, 1);
+        continue;
+      }
+      p.life += dt;
+      const k = Math.min(1, p.life / p.duration);
+      const dest = new THREE.Vector3(t.x, t.kind === 'building' ? 2.2 : 1.3, t.z);
+      p.mesh.position.set(
+        p.origin.x + (dest.x - p.origin.x) * k,
+        p.origin.y + (dest.y - p.origin.y) * k + Math.sin(Math.PI * k) * p.arc,
+        p.origin.z + (dest.z - p.origin.z) * k
+      );
+      if (p.mesh.geometry.type === 'CylinderGeometry') {
+        p.mesh.quaternion.setFromUnitVectors(
+          new THREE.Vector3(0, 1, 0),
+          new THREE.Vector3(dest.x - p.origin.x, dest.y - p.origin.y, dest.z - p.origin.z).normalize()
+        );
+      }
+      if (p.life >= p.duration) {
+        damageEntity(t, p.damage);
+        scene.remove(p.mesh);
+        projectiles.splice(i, 1);
+      }
+    }
+
+    if (chosen && selectionBox.querySelector('.health-line')) {
+      const bar = selectionBox.querySelector('.health-line i');
+      if (bar) bar.style.width = `${Math.max(0, (chosen.hp / chosen.maxHp) * 100)}%`;
+    }
+
+    for (const actor of ambientActors) {
+      if (actor.cart) {
+        actor.x += dt * 1.15;
+        if (actor.x > 24) {
+          actor.x = -26;
+          actor.paidToll = false;
+          actor.clickedPass = false;
+        }
+        if (!actor.paidToll && actor.x > -2 && keep && !keep.dead) {
+          actor.paidToll = true;
+          const toll = 12 + keep.level * 5 + getMarketCount() * 18;
+          stock.gold += toll;
+          spawnFloatingGain(new THREE.Vector3(actor.x, 1.5, actor.z), `+${toll} ✦ Pedágio`);
+          updateResources();
+        }
+        actor.mesh.position.set(actor.x, 0, actor.z + Math.sin(elapsed * 0.7) * 0.45);
+        actor.mesh.rotation.y = 0;
+        continue;
+      }
+      const target = actor.route[actor.index];
+      const dx = target[0] - actor.mesh.position.x;
+      const dz = target[1] - actor.mesh.position.z;
+      const dist = Math.hypot(dx, dz);
+      if (dist < 0.35) {
+        actor.index = (actor.index + 1) % actor.route.length;
+        continue;
+      }
+      actor.phase += dt * actor.speed * 7;
+      actor.mesh.position.x += (dx / dist) * actor.speed * dt;
+      actor.mesh.position.z += (dz / dist) * actor.speed * dt;
+      actor.mesh.rotation.y = Math.atan2(dx, dz);
+      const swing = Math.sin(actor.phase) * 0.55;
+      actor.limbs[0].rotation.x = -swing * 0.45;
+      actor.limbs[1].rotation.x = swing * 0.45;
+      actor.limbs[2].rotation.x = swing;
+      actor.limbs[3].rotation.x = -swing;
+    }
+  }
+
+  if (!paused && tutorialDone && keep && !keep.dead && !homeRaidTriggered && postTutorialElapsed >= 95 && !battle) {
+    startHomeRaid();
+  }
+  if (homeRaid && homeRaidEnemies.length && homeRaidEnemies.every(u => u.dead)) {
+    stock.gold += 150;
+    updateResources();
+    endHomeRaid('Invasão repelida! Aurelia recebeu +150 ✦ pela defesa.');
+  }
+
+  for (const flag of flags) flag.rotation.z = Math.sin(elapsed * 2.2 + flag.position.x) * 0.045;
+  for (const e of entities) {
+    if (e.type === 'forge' && e.mesh.userData.smoke) {
+      const smoke = e.mesh.userData.smoke;
+      smoke.position.y = 1.82 + Math.sin(elapsed * 2.4 + e.x) * 0.12;
+      smoke.scale.setScalar(0.82 + Math.sin(elapsed * 1.6 + e.z) * 0.18);
+    }
+  }
+  if (toastClock > 0) {
+    toastClock -= dt;
+    if (toastClock <= 0) document.querySelector('#toast').classList.remove('show');
+  }
+
+  setCamera();
+  renderer.render(scene, camera);
+}
+requestAnimationFrame(animate);
+
+window.addEventListener('resize', () => {
+  renderer.setSize(innerWidth, innerHeight);
+  renderer.setPixelRatio(Math.min(devicePixelRatio, 1.8));
+  setCamera();
+});
+
+updateResources();
+renderSelection();
